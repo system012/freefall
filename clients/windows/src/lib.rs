@@ -27,8 +27,10 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod open;
+pub mod ui;
 pub mod uia;
 pub mod update;
+pub mod voice;
 pub mod winlist;
 
 #[cfg(windows)]

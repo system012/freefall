@@ -31,6 +31,14 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Advertise `"voice.out"` in `session.create` (opt-in binary PCM16 24 kHz
+    /// agent voice playback).
+    pub enable_voice_out: bool,
+    /// Advertise `"tts"` in `session.create` so the brain synthesizes `say`
+    /// lines into `voice_out` binary frames.
+    pub enable_tts: bool,
+    /// Advertise `"live"` in `session.create` for continuous Live audio sessions.
+    pub enable_live: bool,
 }
 
 impl ClientConfig {
@@ -42,6 +50,9 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            enable_voice_out: false,
+            enable_tts: false,
+            enable_live: false,
         }
     }
 }
@@ -84,7 +95,16 @@ pub enum ClientEvent {
     TaskUpdated(TaskUpdated),
     ConfirmRequest(ConfirmRequest),
     Draw(DrawCommand),
-    Error { code: String, message: String },
+    /// Binary `voice_out` (kind 3) PCM16LE 24 kHz mono audio chunk from the brain.
+    VoiceOut {
+        ts: f64,
+        seq: u32,
+        pcm16: Vec<u8>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
     Stopped(String),
 }
 
@@ -92,6 +112,10 @@ pub enum ClientEvent {
 pub trait ClientObserver {
     fn on_event(&mut self, event: &ClientEvent);
 }
+
+/// Zero-copy callback invoked immediately when a binary `voice_out` PCM16LE
+/// 24 kHz mono frame arrives, avoiding extra buffering or allocation delay.
+pub type VoiceOutHandler = Box<dyn FnMut(f64, u32, &[u8])>;
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
@@ -138,10 +162,12 @@ pub struct Client<T: Transport> {
     overlay: Box<dyn OverlayBackend>,
     confirm_handler: Option<ConfirmHandler>,
     observer: Option<Box<dyn ClientObserver>>,
+    voice_out_handler: Option<VoiceOutHandler>,
     started: Instant,
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -179,10 +205,12 @@ impl<T: Transport> Client<T> {
             overlay: Box::new(NoopOverlay),
             confirm_handler: None,
             observer: None,
+            voice_out_handler: None,
             started: Instant::now(),
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -216,6 +244,11 @@ impl<T: Transport> Client<T> {
 
     pub fn set_observer(&mut self, observer: Box<dyn ClientObserver>) {
         self.observer = Some(observer);
+    }
+
+    /// Register a zero-delay callback for incoming binary `voice_out` frames.
+    pub fn set_voice_out_handler(&mut self, handler: VoiceOutHandler) {
+        self.voice_out_handler = Some(handler);
     }
 
     fn emit(&mut self, event: ClientEvent) {
@@ -259,6 +292,15 @@ impl<T: Transport> Client<T> {
         if self.overlay.supports_draw() {
             capabilities.push("draw".to_string());
         }
+        if self.cfg.enable_voice_out {
+            capabilities.push("voice.out".to_string());
+        }
+        if self.cfg.enable_tts {
+            capabilities.push("tts".to_string());
+        }
+        if self.cfg.enable_live {
+            capabilities.push("live".to_string());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -294,6 +336,31 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Stream one PCM16LE 24 kHz mono microphone chunk as a binary `AudioIn`
+    /// (kind 2) WebSocket frame. Returns the monotonic audio sequence number.
+    pub fn send_audio_chunk(&mut self, pcm16_24k_mono: &[u8]) -> Result<u32, String> {
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let seq = self.audio_seq;
+        let frame = media::encode(MediaKind::AudioIn, self.now(), seq, pcm16_24k_mono);
+        self.t.send_binary(frame)?;
+        Ok(seq)
+    }
+
+    /// Signal end of a push-to-talk audio utterance (`input.audio.end`).
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start a Live audio session (`live.start`). Spoken replies are opt-in (`speak`).
+    pub fn live_start(&mut self, speak: bool) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({ "speak": speak }))
+    }
+
+    /// Stop the active Live audio session (`live.stop`).
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -405,7 +472,27 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(buf)) => {
+                match media::decode(&buf) {
+                    Ok((MediaKind::VoiceOut, ts, seq, payload)) => {
+                        if let Some(handler) = self.voice_out_handler.as_mut() {
+                            handler(ts, seq, payload);
+                        }
+                        if self.observer.is_some() {
+                            self.emit(ClientEvent::VoiceOut {
+                                ts,
+                                seq,
+                                pcm16: payload.to_vec(),
+                            });
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.log.push(format!("bad binary frame: {e}"));
+                    }
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
