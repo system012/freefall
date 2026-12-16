@@ -91,7 +91,8 @@ def test_doctor_says_the_terminal_fix_does_not_apply_to_the_app(monkeypatch):
     cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("Local", None))
     assert len(fixes) == 1
-    assert fixes[0].endswith("This is only for a brain you start in this terminal: Freefall.app uses Local.")
+    app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+    assert fixes[0].endswith(f"This is only for a brain you start in this terminal: {app_label} uses Local.")
     # Same provider in the app and here: the fix applies to both, no note.
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
     assert "only for a brain you start in this terminal" not in fixes[0]
