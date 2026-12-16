@@ -66,6 +66,7 @@ $Entry = $Entry[0]
 if ($Entry.DisplayVersion -ne $Version) { throw "Apps and features: version $($Entry.DisplayVersion), expected $Version" }
 if ($Entry.Publisher -ne "Freefall") { throw "Apps and features: publisher '$($Entry.Publisher)'" }
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
+if (-not ($Entry.PSObject.Properties["DisplayIcon"] -and $Entry.DisplayIcon)) { throw "Apps and features: missing DisplayIcon" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
 foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "bin\freefall-app.exe", "brain\python\python.exe", "LICENSE.txt")) {
@@ -120,12 +121,14 @@ if (-not (Test-Path -LiteralPath $Shortcut)) { throw "no Start menu entry at $Sh
 $Link = $Shell.CreateShortcut($Shortcut)
 $Want = Join-Path $BinDir "freefall-app.exe"
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
+if ($Link.IconLocation -notmatch "FreefallIcon\.ico") { throw "the Start menu entry icon is '$($Link.IconLocation)', expected FreefallIcon.ico" }
 Write-Host "Start menu: Freefall -> $($Link.TargetPath)"
 
 if (-not (Test-Path -LiteralPath $TerminalShortcut)) { throw "no Terminal Preview Start menu entry at $TerminalShortcut" }
 $TerminalLink = $Shell.CreateShortcut($TerminalShortcut)
 $WantTerminal = Join-Path $InstallDir "freefall.cmd"
 if ($TerminalLink.TargetPath -ne $WantTerminal) { throw "the Terminal Preview Start menu entry points at '$($TerminalLink.TargetPath)', expected '$WantTerminal'" }
+if ($TerminalLink.IconLocation -notmatch "FreefallIcon\.ico") { throw "the Terminal Preview Start menu entry icon is '$($TerminalLink.IconLocation)', expected FreefallIcon.ico" }
 Write-Host "Start menu: Freefall (Terminal Preview) -> $($TerminalLink.TargetPath)"
 
 $Python = Join-Path $InstallDir "brain\python\python.exe"

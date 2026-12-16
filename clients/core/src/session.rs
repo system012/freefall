@@ -39,6 +39,15 @@ pub struct ClientConfig {
     pub enable_tts: bool,
     /// Advertise `"live"` in `session.create` for continuous Live audio sessions.
     pub enable_live: bool,
+    /// Advertise `"draw.visible"` in `session.create` when the client lets its
+    /// drawing layer appear in captured frames.
+    pub enable_draw_visible: bool,
+    /// Optional `"confirmations"` flag in `session.create` (`Some(false)` turns
+    /// off brain confirmation prompts; deny rules still apply).
+    pub confirmations: Option<bool>,
+    /// Optional `"app_notes"` flag in `session.create` (`Some(false)` prevents
+    /// per-app notes from being sent to the model).
+    pub app_notes: Option<bool>,
 }
 
 impl ClientConfig {
@@ -53,6 +62,9 @@ impl ClientConfig {
             enable_voice_out: false,
             enable_tts: false,
             enable_live: false,
+            enable_draw_visible: false,
+            confirmations: None,
+            app_notes: None,
         }
     }
 }
@@ -101,6 +113,25 @@ pub enum ClientEvent {
         seq: u32,
         pcm16: Vec<u8>,
     },
+    /// Six-clock latency breakdown (`clock.report`).
+    ClockReport(Value),
+    /// Live mode state transition (`live.state`).
+    LiveState {
+        state: String,
+        detail: Option<String>,
+    },
+    /// Live speech transcript update (`live.transcript`).
+    LiveTranscript {
+        text: String,
+        final_flag: bool,
+    },
+    /// Live voice/agent activity transition (`live.activity`).
+    LiveActivity {
+        state: String,
+        detail: Option<String>,
+    },
+    /// Ephemeral ink highlight (`ink.draw`).
+    InkDraw(Value),
     Error {
         code: String,
         message: String,
@@ -292,6 +323,9 @@ impl<T: Transport> Client<T> {
         if self.overlay.supports_draw() {
             capabilities.push("draw".to_string());
         }
+        if self.cfg.enable_draw_visible {
+            capabilities.push("draw.visible".to_string());
+        }
         if self.cfg.enable_voice_out {
             capabilities.push("voice.out".to_string());
         }
@@ -301,6 +335,10 @@ impl<T: Transport> Client<T> {
         if self.cfg.enable_live {
             capabilities.push("live".to_string());
         }
+        let capture = match &self.cfg.scope {
+            CaptureScope::Private { .. } => Some("app".to_string()),
+            CaptureScope::FullScreen { .. } => Some("screen".to_string()),
+        };
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -322,7 +360,10 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            capture,
+            confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
+            app_notes: self.cfg.app_notes,
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -361,6 +402,36 @@ impl<T: Transport> Client<T> {
     /// Stop the active Live audio session (`live.stop`).
     pub fn live_stop(&mut self) -> Result<(), String> {
         self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Notify the brain about a user or client drawing change (`draw.event`).
+    pub fn send_draw_event(&mut self, payload: &Value) -> Result<(), String> {
+        self.send(ev::DRAW_EVENT, payload)
+    }
+
+    /// Request typing an answer into the focused field (`answer.insert`).
+    pub fn send_answer_insert(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::ANSWER_INSERT, &json!({ "text": text }))
+    }
+
+    /// Replace the session's in-memory planner context (`memory.set`).
+    /// Entries are joined with newlines into the protocol's `text` field.
+    pub fn send_memory_set(&mut self, entries: &[String]) -> Result<(), String> {
+        let mut text = entries.join("\n");
+        if text.chars().count() > 2000 {
+            text = text.chars().take(2000).collect();
+        }
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
+    }
+
+    /// Replace the session's in-memory routines (`routines.set`).
+    /// Accepts either a JSON array of routines or a `{"routines": [...]}` object.
+    pub fn send_routines_set(&mut self, routines: &Value) -> Result<(), String> {
+        if routines.is_object() && routines.get("routines").is_some() {
+            self.send(ev::ROUTINES_SET, routines)
+        } else {
+            self.send(ev::ROUTINES_SET, &json!({ "routines": routines }))
+        }
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -584,6 +655,41 @@ impl<T: Transport> Client<T> {
                 if t.state == "done" {
                     self.emit(ClientEvent::StateChanged(ClientStateKind::Done));
                 }
+            }
+            BrainEvent::ClockReport(report) => {
+                self.emit(ClientEvent::ClockReport(report.clone()));
+            }
+            BrainEvent::LiveState(ls) => {
+                let state = if ls.on { "on" } else { "off" }.to_string();
+                let detail = if ls.on {
+                    ls.provider.clone()
+                } else {
+                    ls.error.clone().or_else(|| ls.provider.clone())
+                };
+                self.emit(ClientEvent::LiveState { state, detail });
+            }
+            BrainEvent::LiveTranscript(lt) => {
+                self.emit(ClientEvent::LiveTranscript {
+                    text: lt.text.clone(),
+                    final_flag: lt.is_final,
+                });
+            }
+            BrainEvent::LiveActivity(la) => {
+                let state = if la.interrupted == Some(true) {
+                    "interrupted"
+                } else if la.active {
+                    "active"
+                } else {
+                    "idle"
+                }
+                .to_string();
+                self.emit(ClientEvent::LiveActivity {
+                    state,
+                    detail: Some(la.who.clone()),
+                });
+            }
+            BrainEvent::InkDraw(ink) => {
+                self.emit(ClientEvent::InkDraw(ink.clone()));
             }
             BrainEvent::Other(_) => {}
         }

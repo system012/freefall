@@ -39,14 +39,15 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use crate::cred::{CredStore, WinCredStore};
 use crate::ui::layout::{
-    CommandBarLayout, OnboardingLayout, PopoverContentFlags, PopoverLayout, Rect, SettingsLayout, layout_command_bar,
-    layout_onboarding, layout_popover, layout_settings,
+    CommandBarLayout, HistoryLayout, OnboardingLayout, PopoverContentFlags, PopoverLayout, Rect, SettingsLayout,
+    layout_command_bar, layout_history, layout_onboarding, layout_popover, layout_settings,
 };
 use crate::ui::theme::{BASE_DPI, Color, Palette, ThemeConfig, ThemeMode, Typography};
 use crate::win::d2d::{
-    CommandBarVisualState, D2dContext, OnboardingVisualState, PopoverVisualState, SettingsVisualState,
-    draw_command_bar, draw_onboarding, draw_popover, draw_settings, draw_text, read_wic_bitmap_bgra, to_d2d_color,
-    to_d2d_rounded,
+    CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
+    SettingsPaneGeometry, SettingsVisualState, draw_command_bar, draw_history, draw_onboarding, draw_popover,
+    draw_settings, draw_text, mask_secret_display, onboarding_disclosure_checkbox_rect, read_wic_bitmap_bgra,
+    to_d2d_color, to_d2d_rounded,
 };
 use crate::win::overlay_win::present_layered_bgra;
 
@@ -493,6 +494,7 @@ impl Drop for CommandBarWindow {
 pub struct PopoverAnswerHitAreas {
     pub dismiss_btn: Rect,
     pub copy_btn: Rect,
+    pub insert_btn: Rect,
 }
 
 impl PopoverAnswerHitAreas {
@@ -501,7 +503,12 @@ impl PopoverAnswerHitAreas {
         let btn_h = 20.0;
         let btn_y = card.bottom() - 28.0;
         let copy_btn = Rect::new(card.x + 10.0, btn_y, 50.0, btn_h);
-        Self { dismiss_btn, copy_btn }
+        let insert_btn = Rect::new(copy_btn.right() + 6.0, btn_y, 54.0, btn_h);
+        Self {
+            dismiss_btn,
+            copy_btn,
+            insert_btn,
+        }
     }
 }
 
@@ -656,54 +663,22 @@ impl Drop for PopoverWindow {
     }
 }
 
-// ------------------------------------------------------------------ ShellDialogWindow (Onboarding / Settings)
+// ------------------------------------------------------------------ ShellDialogWindow (Onboarding / Settings / History)
 
-/// Hit-testable interactive rectangles in the Settings dialog (`700x520` DIP).
+/// Hit-testable interactive rectangles in the Settings dialog (`700x520` DIP) across all 7 tabs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SettingsHitAreas {
     pub nav_items: [Rect; 7],
-    pub drive_toggle: Rect,
-    pub speed_segments: [Rect; 3],
-    pub autostart_toggle: Rect,
-    pub key_input: Rect,
-    pub save_key_btn: Rect,
-    pub close_btn: Rect,
+    pub pane: SettingsPaneGeometry,
 }
 
 impl SettingsHitAreas {
     pub fn compute() -> Self {
         let layout = layout_settings();
-        let p = layout.pane.inset(22.0, 18.0);
-        let close_btn = Rect::new(p.right() - 64.0, p.y, 64.0, 26.0);
-        let card1 = Rect::new(p.x, p.y + 34.0, p.w, 170.0);
-        let drive_toggle = Rect::new(card1.right() - 54.0, card1.y + 34.0, 40.0, 22.0);
-        let seg_track_w = 228.0;
-        let seg_track_h = 26.0;
-        let seg_track = Rect::new(
-            card1.right() - 14.0 - seg_track_w,
-            card1.y + 66.0,
-            seg_track_w,
-            seg_track_h,
-        );
-        let seg_w = seg_track.w / 3.0;
-        let speed_segments = [
-            Rect::new(seg_track.x, seg_track.y, seg_w, seg_track.h),
-            Rect::new(seg_track.x + seg_w, seg_track.y, seg_w, seg_track.h),
-            Rect::new(seg_track.x + seg_w * 2.0, seg_track.y, seg_w, seg_track.h),
-        ];
-        let autostart_toggle = Rect::new(card1.right() - 54.0, card1.y + 132.0, 40.0, 22.0);
-        let card2 = Rect::new(p.x, card1.bottom() + 14.0, p.w, 156.0);
-        let card3 = Rect::new(p.x, card2.bottom() + 14.0, p.w, 68.0);
-        let key_input = Rect::new(card3.x + 14.0, card3.y + 34.0, card3.w - 118.0, 26.0);
-        let save_key_btn = Rect::new(card3.right() - 96.0, card3.y + 34.0, 82.0, 26.0);
+        let pane = SettingsPaneGeometry::compute(&layout);
         Self {
             nav_items: layout.nav_items,
-            drive_toggle,
-            speed_segments,
-            autostart_toggle,
-            key_input,
-            save_key_btn,
-            close_btn,
+            pane,
         }
     }
 }
@@ -714,6 +689,7 @@ pub struct OnboardingHitAreas {
     pub step_pills: [Rect; 3],
     pub key_input: Rect,
     pub save_key_btn: Rect,
+    pub disclosure_checkbox: Rect,
     pub back_btn: Rect,
     pub skip_btn: Rect,
     pub primary_btn: Rect,
@@ -726,10 +702,12 @@ impl OnboardingHitAreas {
         let card1 = Rect::new(c.x, c.y, c.w, 126.0);
         let key_input = Rect::new(card1.x + 16.0, card1.y + 94.0, card1.w - 130.0, 24.0);
         let save_key_btn = Rect::new(card1.right() - 106.0, card1.y + 94.0, 90.0, 24.0);
+        let disclosure_checkbox = onboarding_disclosure_checkbox_rect(&layout);
         Self {
             step_pills: layout.step_pills,
             key_input,
             save_key_btn,
+            disclosure_checkbox,
             back_btn: layout.back_btn,
             skip_btn: layout.skip_btn,
             primary_btn: layout.primary_btn,
@@ -767,39 +745,7 @@ fn stroke_rounded_local(
     Ok(())
 }
 
-fn mask_api_key_display(draft: &str, saved: bool, focused: bool) -> (String, bool) {
-    if !draft.is_empty() {
-        let count = draft.chars().count();
-        let prefix: String = draft.chars().take(6).collect();
-        let masked = if count > 6 {
-            format!("{prefix}{}", "•".repeat((count - 6).min(18)))
-        } else {
-            draft.to_string()
-        };
-        let suffix = if focused { "|" } else { "" };
-        (format!("{masked}{suffix}"), false)
-    } else if saved {
-        (
-            if focused {
-                "Paste new OpenAI key (Ctrl+V)|".to_string()
-            } else {
-                "Saved in Credential Vault — click to replace".to_string()
-            },
-            true,
-        )
-    } else {
-        (
-            if focused {
-                "Paste OpenAI API key (Ctrl+V)|".to_string()
-            } else {
-                "Click here & paste OpenAI API key (Ctrl+V)".to_string()
-            },
-            true,
-        )
-    }
-}
-
-/// Native Windows 11 Mica dialog window hosting Onboarding (`720x700`) or Settings (`700x520`).
+/// Native Windows 11 Mica dialog window hosting Onboarding (`720x700`), Settings (`700x520`), or History (`780x520`).
 pub struct ShellDialogWindow {
     hwnd: HWND,
     width: u32,
@@ -925,7 +871,12 @@ impl ShellDialogWindow {
                     },
                     if key_focused { 1.4 } else { 0.9 },
                 )?;
-                let (display, is_placeholder) = mask_api_key_display(key_draft, state.has_saved_key, key_focused);
+                let key_label = state
+                    .provider_key_target
+                    .strip_prefix("Freefall:")
+                    .unwrap_or(&state.provider_key_target);
+                let (display, is_placeholder) =
+                    mask_secret_display(key_draft, state.has_saved_key, key_focused, key_label);
                 draw_text(
                     &rt_base,
                     &ctx.dwrite,
@@ -963,85 +914,42 @@ impl ShellDialogWindow {
         state: &SettingsVisualState,
         theme: ThemeConfig,
     ) -> Result<(), String> {
-        self.render_settings_interactive(ctx, state, "", false, theme)
-    }
-
-    pub fn render_settings_interactive(
-        &self,
-        ctx: &D2dContext,
-        state: &SettingsVisualState,
-        key_draft: &str,
-        key_focused: bool,
-        theme: ThemeConfig,
-    ) -> Result<(), String> {
         let rt = ctx.create_hwnd_target(self.hwnd, self.width, self.height, BASE_DPI)?;
         let layout: SettingsLayout = layout_settings();
-        let hits = SettingsHitAreas::compute();
         let palette = Palette::for_config(theme);
         // SAFETY: paired BeginDraw/EndDraw on valid HWND render target.
         unsafe {
             rt.BeginDraw();
             let rt_base: ID2D1RenderTarget = rt.clone().into();
-            let res = (|| -> Result<(), String> {
-                draw_settings(&rt_base, &ctx.dwrite, &layout, state, &palette)?;
-
-                // Top-right Close button.
-                fill_rounded_local(&rt_base, hits.close_btn, 6.0, palette.surface_sunken)?;
-                stroke_rounded_local(&rt_base, hits.close_btn, 6.0, palette.hairline_strong, 0.9)?;
-                draw_text(
-                    &rt_base,
-                    &ctx.dwrite,
-                    "Close",
-                    hits.close_btn,
-                    Typography::CAPTION,
-                    palette.ink,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    false,
-                )?;
-
-                // Interactive OpenAI API key input field + Save Key button inside Credential Manager card.
-                fill_rounded_local(&rt_base, hits.key_input, 6.0, palette.surface)?;
-                stroke_rounded_local(
-                    &rt_base,
-                    hits.key_input,
-                    6.0,
-                    if key_focused {
-                        palette.canopy
-                    } else {
-                        palette.hairline_strong
-                    },
-                    if key_focused { 1.4 } else { 0.9 },
-                )?;
-                let (display, is_placeholder) = mask_api_key_display(key_draft, state.openai_key_saved, key_focused);
-                draw_text(
-                    &rt_base,
-                    &ctx.dwrite,
-                    &display,
-                    hits.key_input.inset(8.0, 0.0),
-                    Typography::CAPTION,
-                    if is_placeholder { palette.ink3 } else { palette.ink },
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    false,
-                )?;
-                fill_rounded_local(&rt_base, hits.save_key_btn, 6.0, palette.canopy)?;
-                draw_text(
-                    &rt_base,
-                    &ctx.dwrite,
-                    "Save Key",
-                    hits.save_key_btn,
-                    Typography::CAPTION,
-                    Color::WHITE,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    false,
-                )?;
-                Ok(())
-            })();
+            let res = draw_settings(&rt_base, &ctx.dwrite, &layout, state, &palette);
             let end_res = rt.EndDraw(None, None);
             res?;
             end_res.map_err(|e| format!("Settings EndDraw: {e}"))
+        }
+    }
+
+    pub fn render_history(
+        &self,
+        ctx: &D2dContext,
+        state: &HistoryVisualState,
+        theme: ThemeConfig,
+    ) -> Result<(), String> {
+        let rt = ctx.create_hwnd_target(self.hwnd, self.width, self.height, BASE_DPI)?;
+        let fracs = state
+            .tasks
+            .get(state.selected_index)
+            .map(|t| t.clocks.fractions())
+            .unwrap_or([0.0; 6]);
+        let layout: HistoryLayout = layout_history(fracs);
+        let palette = Palette::for_config(theme);
+        // SAFETY: paired BeginDraw/EndDraw on valid HWND render target.
+        unsafe {
+            rt.BeginDraw();
+            let rt_base: ID2D1RenderTarget = rt.clone().into();
+            let res = draw_history(&rt_base, &ctx.dwrite, &layout, state, &palette);
+            let end_res = rt.EndDraw(None, None);
+            res?;
+            end_res.map_err(|e| format!("History EndDraw: {e}"))
         }
     }
 }

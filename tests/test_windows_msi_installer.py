@@ -11,6 +11,7 @@ the MSI is built and installed on Windows in CI.
 """
 
 import re
+import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -48,8 +49,10 @@ def test_a_start_menu_entry_runs_the_launcher():
     assert set(links) == {"Freefall", "Freefall (Terminal Preview)"}
     assert links["Freefall"].get("Target") == "[INSTALLFOLDER]bin\\freefall-app.exe"
     assert links["Freefall"].get("WorkingDirectory") == "INSTALLFOLDER"
+    assert links["Freefall"].get("Icon") == "FreefallIcon.ico"
     assert links["Freefall (Terminal Preview)"].get("Target") == "[INSTALLFOLDER]freefall.cmd"
     assert links["Freefall (Terminal Preview)"].get("WorkingDirectory") == "INSTALLFOLDER"
+    assert links["Freefall (Terminal Preview)"].get("Icon") == "FreefallIcon.ico"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -73,6 +76,9 @@ def test_apps_and_features_lists_it_with_links_and_no_modify():
     props = {p.get("Id"): p.get("Value") for p in pkg.findall(f"{W}Property")}
     assert props["ARPURLINFOABOUT"].startswith("https://github.com/")
     assert props["ARPHELPLINK"].startswith("https://github.com/")
+    assert props["ARPPRODUCTICON"] == "FreefallIcon.ico"
+    icons = {i.get("Id"): i.get("SourceFile") for i in pkg.findall(f"{W}Icon")}
+    assert icons == {"FreefallIcon.ico": "$(var.IconPath)"}
     # No Modify button: WixUI_Minimal sets ARPNOMODIFY=1 (and so must not be
     # set here, see below); check-msi.ps1 sees the result on Windows.
     assert pkg.find(f"{UI}WixUI").get("Id") == "WixUI_Minimal"
@@ -142,13 +148,14 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
+    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON"}, "the check sees our properties"
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert '$UiExt = "WixToolset.UI.wixext/$WixVersion"' in SCRIPT
     assert "& $Wix extension add $UiExt" in SCRIPT and "-ext $UiExt" in SCRIPT
     assert '-d "LicenseRtf=$LicenseRtf"' in SCRIPT
+    assert '-d "IconPath=$IconPath"' in SCRIPT
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
@@ -269,3 +276,57 @@ def test_the_lock_tool_reads_and_writes_utf8():
     assert len(calls) >= 8
     for call in calls:
         assert 'encoding="utf-8"' in call, call
+
+
+def test_windows_ico_has_multi_resolution_png_frames():
+    ico = (PKG / "Freefall.ico").read_bytes()
+    assert len(ico) >= 6
+    reserved, icon_type, count = struct.unpack_from("<HHH", ico, 0)
+    assert reserved == 0 and icon_type == 1
+    expected_sizes = [16, 24, 32, 48, 64, 256]
+    assert count == len(expected_sizes)
+    found_sizes = []
+    for i in range(count):
+        w, h, _colors, _res, planes, bpp, size, offset = struct.unpack_from("<BBBBHHII", ico, 6 + i * 16)
+        dim_w = 256 if w == 0 else w
+        dim_h = 256 if h == 0 else h
+        assert dim_w == dim_h
+        assert planes == 1 and bpp == 32
+        payload = ico[offset : offset + size]
+        assert len(payload) == size
+        assert payload[:8] == b"\x89PNG\r\n\x1a\n", f"{dim_w}px frame must be PNG-compressed"
+        # PNG IHDR chunk starts at byte 8 (4-byte length + b"IHDR" + width + height).
+        assert payload[12:16] == b"IHDR"
+        png_w, png_h = struct.unpack_from(">II", payload, 16)
+        assert (png_w, png_h) == (dim_w, dim_h)
+        found_sizes.append(dim_w)
+    assert found_sizes == expected_sizes
+
+
+def test_windows_app_manifest_has_dpi_visual_styles_compat_and_long_paths():
+    manifest_text = (PKG / "freefall-app.manifest").read_text(encoding="utf-8")
+    root = ET.fromstring(manifest_text)
+    asm_v1 = "{urn:schemas-microsoft-com:asm.v1}"
+    asm_v3 = "{urn:schemas-microsoft-com:asm.v3}"
+    compat_v1 = "{urn:schemas-microsoft-com:compatibility.v1}"
+    smi_2005 = "{http://schemas.microsoft.com/SMI/2005/WindowsSettings}"
+    smi_2016 = "{http://schemas.microsoft.com/SMI/2016/WindowsSettings}"
+
+    assert root.tag == f"{asm_v1}assembly"
+    dep_ids = [el.attrib for el in root.findall(f".//{asm_v1}dependentAssembly/{asm_v1}assemblyIdentity")]
+    assert any(d.get("name") == "Microsoft.Windows.Common-Controls" and d.get("version") == "6.0.0.0" for d in dep_ids)
+    exec_level = root.find(f".//{asm_v3}requestedExecutionLevel")
+    assert exec_level is not None and exec_level.get("level") == "asInvoker"
+    supported = {el.get("Id") for el in root.findall(f".//{compat_v1}supportedOS")}
+    assert "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" in supported  # Windows 10 / 11
+    assert root.findtext(f".//{smi_2005}dpiAware") == "true/pm"
+    assert root.findtext(f".//{smi_2016}dpiAwareness") == "PerMonitorV2"
+    assert root.findtext(f".//{smi_2016}longPathAware") == "true"
+
+
+def test_windows_build_rs_embeds_res_only_for_msvc():
+    build_rs = (ROOT / "clients/windows/build.rs").read_text(encoding="utf-8")
+    assert 'target_os != "windows" || target_env != "msvc"' in build_rs
+    assert "cargo:rustc-link-arg-bin=freefall-app=" in build_rs
+    assert "cargo:rerun-if-changed=packaging/Freefall.ico" in build_rs
+    assert "cargo:rerun-if-changed=packaging/freefall-app.manifest" in build_rs

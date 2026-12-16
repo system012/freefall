@@ -48,14 +48,18 @@ use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPro
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::core::{GUID, HSTRING, Interface};
 
-use crate::ui::app_state::{AppSettings, StepRecord, StepStatus, TaskRecord};
+use crate::ui::app_state::{
+    AppSettings, CaptureScopeSetting, DayGroup, PointerTolerance, StepRecord, StepStatus, SttEngine, TaskRecord,
+    TaskStatus, TtsEngine,
+};
 use crate::ui::buddy::{BuddyFrame, BuddyState, ConfirmFrame, DROP_HOTSPOT, SpeechBubbleFrame, SpeechBubbleKind};
 use crate::ui::draw::DrawItem;
 use crate::ui::flight::FlightSpeed;
 use crate::ui::layout::{
-    CommandBarLayout, ConfirmPillLayout, LabelPillLayout, OnboardingLayout, PopoverLayout, Rect, SettingsLayout,
+    CommandBarLayout, ConfirmPillLayout, HistoryLayout, LabelPillLayout, OnboardingLayout, PopoverLayout, Rect,
+    SettingsLayout,
 };
-use crate::ui::onboarding::{OnboardingStep, OnboardingTab, PermissionFocus};
+use crate::ui::onboarding::{OnboardingStep, OnboardingTab, PermissionFocus, ProviderId};
 use crate::ui::theme::{
     BASE_DPI, Color, Palette, Point2D, RADIUS_ANSWER_CARD, RADIUS_BUBBLE, RADIUS_INPUT, RADIUS_NOTE_CARD,
     RADIUS_POPOVER, TextStyle, ThemeConfig, Typography,
@@ -2291,6 +2295,54 @@ unsafe fn draw_arrowhead(
     }
 }
 
+// ------------------------------------------------------------------ Provider Credential Key Helper
+
+/// Maps a [`ProviderId`] to its exact Windows Credential Manager key name (`Freefall:<KEY>`),
+/// or `None` for local/plan/demo providers that do not require an API key.
+pub const fn provider_cred_key(provider: ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::OpenAi => Some("OPENAI_API_KEY"),
+        ProviderId::Anthropic => Some("ANTHROPIC_API_KEY"),
+        ProviderId::Gemini => Some("GEMINI_API_KEY"),
+        ProviderId::OpenRouter => Some("OPENROUTER_API_KEY"),
+        ProviderId::DeepSeek => Some("DEEPSEEK_API_KEY"),
+        ProviderId::Ollama | ProviderId::ChatGptPlan | ProviderId::Demo => None,
+    }
+}
+
+/// Mask a secret API key draft for display inside a Direct2D text box.
+pub fn mask_secret_display(draft: &str, saved: bool, focused: bool, key_label: &str) -> (String, bool) {
+    if !draft.is_empty() {
+        let count = draft.chars().count();
+        let prefix: String = draft.chars().take(6).collect();
+        let masked = if count > 6 {
+            format!("{prefix}{}", "•".repeat((count - 6).min(18)))
+        } else {
+            draft.to_string()
+        };
+        let suffix = if focused { "|" } else { "" };
+        (format!("{masked}{suffix}"), false)
+    } else if saved {
+        (
+            if focused {
+                format!("Paste new {key_label} (Ctrl+V)|")
+            } else {
+                "Saved in Credential Vault — click to replace".to_string()
+            },
+            true,
+        )
+    } else {
+        (
+            if focused {
+                format!("Paste {key_label} (Ctrl+V)|")
+            } else {
+                format!("Click here & paste {key_label} (Ctrl+V)")
+            },
+            true,
+        )
+    }
+}
+
 // ------------------------------------------------------------------ Onboarding (`720x700` DIP)
 
 #[derive(Debug, Clone)]
@@ -2299,9 +2351,14 @@ pub struct OnboardingVisualState {
     pub provider_name: String,
     pub model_name: String,
     pub data_recipient: String,
+    pub provider_key_target: String,
     pub has_saved_key: bool,
     pub permissions: [bool; 3],
     pub hotkey_ptt: String,
+    pub disclosure_accepted: bool,
+    pub can_go_back: bool,
+    pub can_skip: bool,
+    pub primary_label: String,
 }
 
 impl Default for OnboardingVisualState {
@@ -2311,15 +2368,28 @@ impl Default for OnboardingVisualState {
             provider_name: "OpenAI".to_string(),
             model_name: "gpt-6-luna".to_string(),
             data_recipient: "OpenAI".to_string(),
+            provider_key_target: "Freefall:OPENAI_API_KEY".to_string(),
             has_saved_key: true,
             permissions: [true, true, true],
             hotkey_ptt: "Ctrl+Space".to_string(),
+            disclosure_accepted: false,
+            can_go_back: false,
+            can_skip: true,
+            primary_label: "Continue".to_string(),
         }
     }
 }
 
+/// Computes the interactive disclosure checkbox rect inside the Onboarding layout (`720x700` DIP).
+pub fn onboarding_disclosure_checkbox_rect(layout: &OnboardingLayout) -> Rect {
+    let c = layout.content;
+    let card1 = Rect::new(c.x, c.y, c.w, 126.0);
+    let disc = Rect::new(c.x, card1.bottom() + 12.0, c.w, 100.0);
+    Rect::new(disc.x + 16.0, disc.y + 68.0, disc.w - 32.0, 24.0)
+}
+
 /// Renders the `720 x 700` DIP Onboarding window with altitude sky hero, 3-step pills,
-/// OpenAI provider card, disclosure bar, Windows access checks, and voice step.
+/// provider card, interactive disclosure gate, real Windows access checks, and footer buttons.
 pub fn draw_onboarding(
     rt: &ID2D1RenderTarget,
     factory: &ID2D1Factory1,
@@ -2348,7 +2418,8 @@ pub fn draw_onboarding(
     for (i, tab) in OnboardingTab::ALL.iter().enumerate() {
         let r = layout.step_pills[i];
         let is_active = current_tab == Some(*tab);
-        let is_done = current_tab.is_some_and(|ct| (*tab as usize) < (ct as usize));
+        let is_done =
+            current_tab.is_some_and(|ct| (*tab as usize) < (ct as usize)) || state.step == OnboardingStep::Practice;
         let bg = if is_active {
             palette.card_on
         } else {
@@ -2403,10 +2474,17 @@ pub fn draw_onboarding(
             Rect::new(layout.hero.x + 28.0, layout.hero.y + 26.0, 42.0, 42.0),
             palette,
         )?;
+        let hero_title = match state.step {
+            OnboardingStep::Agent => "Meet Freefall for Windows",
+            OnboardingStep::Share => "Review what is shared",
+            OnboardingStep::Permissions => "Windows access checks",
+            OnboardingStep::Voice => "Talk from any app",
+            OnboardingStep::Practice => "Ready for your first task",
+        };
         draw_text(
             rt,
             dwrite,
-            "Meet Freefall for Windows",
+            hero_title,
             Rect::new(layout.hero.x + 84.0, layout.hero.y + 24.0, layout.hero.w - 112.0, 34.0),
             Typography::DISPLAY_OB,
             palette.ink,
@@ -2427,7 +2505,7 @@ pub fn draw_onboarding(
         )?;
     }
 
-    // Content area: Agent/OpenAI card + Disclosure bar + Windows Access checks.
+    // Content area: Provider card + Disclosure gate + Windows Access checks.
     let c = layout.content;
     let card1 = Rect::new(c.x, c.y, c.w, 126.0);
     fill_rounded(rt, card1, 10.0, palette.card_on)?;
@@ -2476,7 +2554,10 @@ pub fn draw_onboarding(
     draw_text(
         rt,
         dwrite,
-        "Saved in Windows Credential Manager (Freefall:OPENAI_API_KEY). Never written to disk.",
+        &format!(
+            "Saved in Windows Credential Manager ({}). Never written to disk.",
+            state.provider_key_target
+        ),
         Rect::new(card1.x + 16.0, card1.y + 42.0, card1.w - 32.0, 22.0),
         Typography::CALLOUT,
         palette.ink2_ob,
@@ -2491,7 +2572,7 @@ pub fn draw_onboarding(
             "Data goes to {} · Press {} to talk from any app",
             state.data_recipient, state.hotkey_ptt
         ),
-        Rect::new(card1.x + 16.0, card1.y + 72.0, card1.w - 32.0, 22.0),
+        Rect::new(card1.x + 16.0, card1.y + 68.0, card1.w - 32.0, 22.0),
         Typography::LABEL,
         palette.accent_text,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2499,10 +2580,30 @@ pub fn draw_onboarding(
         false,
     )?;
 
-    // Disclosure card with 4 DIP left action bar.
-    let disc = Rect::new(c.x, card1.bottom() + 14.0, c.w, 84.0);
-    fill_rounded(rt, disc, 8.0, palette.surface_sunken_ob)?;
-    stroke_rounded(rt, disc, 8.0, palette.hairline, 0.8)?;
+    // Disclosure card with 4 DIP left action bar + interactive acceptance checkbox.
+    let disc = Rect::new(c.x, card1.bottom() + 12.0, c.w, 100.0);
+    let highlight_gate = state.step == OnboardingStep::Share && !state.disclosure_accepted;
+    fill_rounded(
+        rt,
+        disc,
+        8.0,
+        if highlight_gate {
+            palette.card_on
+        } else {
+            palette.surface_sunken_ob
+        },
+    )?;
+    stroke_rounded(
+        rt,
+        disc,
+        8.0,
+        if highlight_gate {
+            palette.canopy
+        } else {
+            palette.hairline
+        },
+        if highlight_gate { 1.4 } else { 0.8 },
+    )?;
     fill_rounded(
         rt,
         Rect::new(disc.x, disc.y + 6.0, 4.0, disc.h - 12.0),
@@ -2512,8 +2613,8 @@ pub fn draw_onboarding(
     draw_text(
         rt,
         dwrite,
-        "What is shared",
-        Rect::new(disc.x + 16.0, disc.y + 8.0, disc.w - 28.0, 20.0),
+        "What is shared (required before continuing)",
+        Rect::new(disc.x + 16.0, disc.y + 8.0, disc.w - 28.0, 18.0),
         Typography::HEADLINE,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2524,7 +2625,7 @@ pub fn draw_onboarding(
         rt,
         dwrite,
         "Windows draws a yellow border while screen capture is active. Press Esc twice at any time to stop immediately.",
-        Rect::new(disc.x + 16.0, disc.y + 30.0, disc.w - 28.0, 44.0),
+        Rect::new(disc.x + 16.0, disc.y + 28.0, disc.w - 28.0, 34.0),
         Typography::CALLOUT,
         palette.ink2_ob,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2532,31 +2633,96 @@ pub fn draw_onboarding(
         true,
     )?;
 
-    // Windows Access checks (3 rows).
+    let check_row = onboarding_disclosure_checkbox_rect(layout);
+    let check_box = Rect::new(check_row.x, check_row.y + 3.0, 18.0, 18.0);
+    fill_rounded(
+        rt,
+        check_box,
+        4.0,
+        if state.disclosure_accepted {
+            palette.canopy
+        } else {
+            palette.surface
+        },
+    )?;
+    stroke_rounded(
+        rt,
+        check_box,
+        4.0,
+        if state.disclosure_accepted {
+            palette.canopy
+        } else {
+            palette.hairline_strong
+        },
+        1.1,
+    )?;
+    if state.disclosure_accepted {
+        draw_text(
+            rt,
+            dwrite,
+            "✓",
+            check_box,
+            Typography::CAPTION,
+            Color::WHITE,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+    draw_text(
+        rt,
+        dwrite,
+        &format!(
+            "I understand screen frames and voice go to {} while active",
+            state.data_recipient
+        ),
+        Rect::new(check_box.right() + 10.0, check_row.y, check_row.w - 28.0, check_row.h),
+        Typography::LABEL,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // Windows Access checks (3 rows, driven by real probed status).
     let focuses = PermissionFocus::rows(&state.permissions);
     let perm_labels = [
-        ("Screen Capture", "Windows.Graphics.Capture supported"),
-        ("Microphone (WASAPI)", "24 kHz mono capture ready"),
+        (
+            "Screen Capture",
+            if state.permissions[0] {
+                "Windows.Graphics.Capture supported"
+            } else {
+                "Windows.Graphics.Capture unavailable on this system"
+            },
+        ),
+        (
+            "Microphone (WASAPI)",
+            if state.permissions[1] {
+                "24 kHz mono capture ready"
+            } else {
+                "Microphone unavailable or denied in Windows Privacy Settings"
+            },
+        ),
         (
             "Desktop Control (UIA)",
             "Standard apps ready (Admin apps isolated by UIPI)",
         ),
     ];
-    let mut py = disc.bottom() + 14.0;
+    let mut py = disc.bottom() + 12.0;
     for (i, (title, sub)) in perm_labels.iter().enumerate() {
-        let row = Rect::new(c.x, py, c.w, 42.0);
+        let row = Rect::new(c.x, py, c.w, 40.0);
         fill_rounded(rt, row, 8.0, palette.surface_sunken_ob)?;
         let badge_col = match focuses[i] {
             PermissionFocus::Done => palette.landed,
             PermissionFocus::Current => palette.canopy,
             PermissionFocus::Waiting => palette.ink3,
         };
-        fill_circle(rt, row.x + 18.0, row.y + 21.0, 5.0, badge_col)?;
+        fill_circle(rt, row.x + 18.0, row.y + 20.0, 5.0, badge_col)?;
         draw_text(
             rt,
             dwrite,
             title,
-            Rect::new(row.x + 34.0, row.y + 4.0, 220.0, 18.0),
+            Rect::new(row.x + 34.0, row.y + 3.0, 220.0, 18.0),
             Typography::HEADLINE,
             palette.ink,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2567,17 +2733,17 @@ pub fn draw_onboarding(
             rt,
             dwrite,
             sub,
-            Rect::new(row.x + 34.0, row.y + 21.0, row.w - 48.0, 16.0),
+            Rect::new(row.x + 34.0, row.y + 20.0, row.w - 48.0, 16.0),
             Typography::CAPTION,
             palette.ink2_ob,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
-        py = row.bottom() + 8.0;
+        py = row.bottom() + 7.0;
     }
 
-    // Footer buttons (`Back`, `Skip`, `Continue`).
+    // Footer buttons (`Back`, `Skip`, `Continue` / `Finish`).
     fill_rounded(
         rt,
         Rect::new(0.0, layout.footer.y, layout.window.w, 1.0),
@@ -2591,27 +2757,39 @@ pub fn draw_onboarding(
         "Back",
         layout.back_btn,
         Typography::LABEL,
-        palette.ink2,
+        if state.can_go_back { palette.ink2 } else { palette.ink3 },
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_text(
+    if state.can_skip {
+        draw_text(
+            rt,
+            dwrite,
+            "Skip",
+            layout.skip_btn,
+            Typography::LABEL,
+            palette.ink2,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+    let primary_enabled = state.step != OnboardingStep::Share || state.disclosure_accepted;
+    fill_rounded(
         rt,
-        dwrite,
-        "Skip",
-        layout.skip_btn,
-        Typography::LABEL,
-        palette.ink2,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
+        layout.primary_btn,
+        7.0,
+        if primary_enabled {
+            palette.action
+        } else {
+            palette.ink3.with_alpha(0.45)
+        },
     )?;
-    fill_rounded(rt, layout.primary_btn, 7.0, palette.action)?;
     draw_text(
         rt,
         dwrite,
-        "Continue",
+        &state.primary_label,
         layout.primary_btn,
         Typography::LABEL,
         Color::WHITE,
@@ -2622,26 +2800,387 @@ pub fn draw_onboarding(
     Ok(())
 }
 
-// ------------------------------------------------------------------ Settings (`700x520` DIP)
+// ------------------------------------------------------------------ Settings (`700x520` DIP, 7 Interactive Tabs)
 
 #[derive(Debug, Clone)]
 pub struct SettingsVisualState {
     pub active_section: usize,
     pub settings: AppSettings,
-    pub openai_key_saved: bool,
+    pub provider_key_saved: bool,
+    pub ask_before_acting: bool,
+    pub mic_status: String,
+    pub hotkey_status: String,
+    pub running_apps: Vec<String>,
+    pub update_status: String,
+    pub model_draft: String,
+    pub model_focused: bool,
+    pub key_draft: String,
+    pub key_focused: bool,
 }
 
 impl Default for SettingsVisualState {
     fn default() -> Self {
+        let settings = AppSettings::default();
+        let model_draft = settings.model.clone();
         Self {
-            active_section: 3, // Safety / Models overview
-            settings: AppSettings::default(),
-            openai_key_saved: true,
+            active_section: 3, // Safety tab by default
+            settings,
+            provider_key_saved: true,
+            ask_before_acting: true,
+            mic_status: "Microphone ready (WASAPI 24 kHz mono)".to_string(),
+            hotkey_status: "All global shortcuts clear — no conflicts detected".to_string(),
+            running_apps: vec![
+                "Code.exe".to_string(),
+                "chrome.exe".to_string(),
+                "notepad.exe".to_string(),
+            ],
+            update_status: "Click Check for Updates to query signed GitHub releases.".to_string(),
+            model_draft,
+            model_focused: false,
+            key_draft: String::new(),
+            key_focused: false,
         }
     }
 }
 
-/// Renders the `700 x 520` DIP Settings window (`170` DIP left nav rail + grouped right pane).
+/// Shared hit-testable geometry for all 7 Settings tabs (`700 x 520` DIP).
+/// Both `draw_settings` and `freefall_app.rs` use this exact layout so drawing and clicks never drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsPaneGeometry {
+    pub close_btn: Rect,
+    // Tab 0: General
+    pub gen_mode_segments: [Rect; 4],
+    pub gen_speed_segments: [Rect; 3],
+    pub gen_show_buddy_toggle: Rect,
+    pub gen_follow_cursor_toggle: Rect,
+    pub gen_draw_enabled_toggle: Rect,
+    pub gen_draw_visible_toggle: Rect,
+    pub gen_autostart_toggle: Rect,
+    pub gen_rerun_onboarding_btn: Rect,
+    // Tab 1: Voice
+    pub voice_tts_toggle: Rect,
+    pub voice_tts_engine_segments: [Rect; 3],
+    pub voice_test_reply_btn: Rect,
+    pub voice_stt_engine_segments: [Rect; 2],
+    pub voice_refresh_mic_btn: Rect,
+    // Tab 2: Models
+    pub models_provider_pills: [Rect; 8],
+    pub models_name_input: Rect,
+    pub models_name_apply_btn: Rect,
+    pub models_key_input: Rect,
+    pub models_save_key_btn: Rect,
+    // Tab 3: Safety
+    pub safety_drive_toggle: Rect,
+    pub safety_ask_toggle: Rect,
+    pub safety_countdown_minus: Rect,
+    pub safety_countdown_plus: Rect,
+    pub safety_tolerance_segments: [Rect; 3],
+    // Tab 4: Shortcuts
+    pub shortcuts_check_btn: Rect,
+    // Tab 5: Privacy
+    pub privacy_scope_segments: [Rect; 2],
+    pub privacy_refresh_apps_btn: Rect,
+    pub privacy_app_rows: [Rect; 5],
+    pub privacy_see_freefall_toggle: Rect,
+    pub privacy_remember_toggle: Rect,
+    pub privacy_clear_memory_btn: Rect,
+    // Tab 6: About
+    pub about_check_updates_btn: Rect,
+}
+
+impl SettingsPaneGeometry {
+    pub fn compute(layout: &SettingsLayout) -> Self {
+        let p = layout.pane.inset(22.0, 18.0);
+        let close_btn = Rect::new(p.right() - 64.0, p.y, 64.0, 26.0);
+
+        // --- Tab 0: General ---
+        let g_c1 = Rect::new(p.x, p.y + 34.0, p.w, 108.0);
+        let g_mode_track = Rect::new(g_c1.right() - 14.0 - 280.0, g_c1.y + 34.0, 280.0, 26.0);
+        let gm_w = g_mode_track.w / 4.0;
+        let gen_mode_segments = [
+            Rect::new(g_mode_track.x, g_mode_track.y, gm_w, g_mode_track.h),
+            Rect::new(g_mode_track.x + gm_w, g_mode_track.y, gm_w, g_mode_track.h),
+            Rect::new(g_mode_track.x + gm_w * 2.0, g_mode_track.y, gm_w, g_mode_track.h),
+            Rect::new(g_mode_track.x + gm_w * 3.0, g_mode_track.y, gm_w, g_mode_track.h),
+        ];
+        let g_spd_track = Rect::new(g_c1.right() - 14.0 - 228.0, g_c1.y + 70.0, 228.0, 26.0);
+        let gs_w = g_spd_track.w / 3.0;
+        let gen_speed_segments = [
+            Rect::new(g_spd_track.x, g_spd_track.y, gs_w, g_spd_track.h),
+            Rect::new(g_spd_track.x + gs_w, g_spd_track.y, gs_w, g_spd_track.h),
+            Rect::new(g_spd_track.x + gs_w * 2.0, g_spd_track.y, gs_w, g_spd_track.h),
+        ];
+        let g_c2 = Rect::new(p.x, g_c1.bottom() + 12.0, p.w, 164.0);
+        let gen_show_buddy_toggle = Rect::new(g_c2.right() - 54.0, g_c2.y + 34.0, 40.0, 22.0);
+        let gen_follow_cursor_toggle = Rect::new(g_c2.right() - 54.0, g_c2.y + 66.0, 40.0, 22.0);
+        let gen_draw_enabled_toggle = Rect::new(g_c2.right() - 54.0, g_c2.y + 98.0, 40.0, 22.0);
+        let gen_draw_visible_toggle = Rect::new(g_c2.right() - 54.0, g_c2.y + 130.0, 40.0, 22.0);
+        let g_c3 = Rect::new(p.x, g_c2.bottom() + 12.0, p.w, 102.0);
+        let gen_autostart_toggle = Rect::new(g_c3.right() - 54.0, g_c3.y + 34.0, 40.0, 22.0);
+        let gen_rerun_onboarding_btn = Rect::new(g_c3.right() - 174.0, g_c3.y + 66.0, 160.0, 26.0);
+
+        // --- Tab 1: Voice ---
+        let v_c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
+        let voice_tts_toggle = Rect::new(v_c1.right() - 54.0, v_c1.y + 34.0, 40.0, 22.0);
+        let v_tts_track = Rect::new(v_c1.right() - 14.0 - 258.0, v_c1.y + 68.0, 258.0, 26.0);
+        let vt_w = v_tts_track.w / 3.0;
+        let voice_tts_engine_segments = [
+            Rect::new(v_tts_track.x, v_tts_track.y, vt_w, v_tts_track.h),
+            Rect::new(v_tts_track.x + vt_w, v_tts_track.y, vt_w, v_tts_track.h),
+            Rect::new(v_tts_track.x + vt_w * 2.0, v_tts_track.y, vt_w, v_tts_track.h),
+        ];
+        let voice_test_reply_btn = Rect::new(v_c1.right() - 150.0, v_c1.y + 106.0, 136.0, 26.0);
+
+        let v_c2 = Rect::new(p.x, v_c1.bottom() + 12.0, p.w, 106.0);
+        let v_stt_track = Rect::new(v_c2.right() - 14.0 - 220.0, v_c2.y + 34.0, 220.0, 26.0);
+        let vs_w = v_stt_track.w / 2.0;
+        let voice_stt_engine_segments = [
+            Rect::new(v_stt_track.x, v_stt_track.y, vs_w, v_stt_track.h),
+            Rect::new(v_stt_track.x + vs_w, v_stt_track.y, vs_w, v_stt_track.h),
+        ];
+        let v_c3 = Rect::new(p.x, v_c2.bottom() + 12.0, p.w, 98.0);
+        let voice_refresh_mic_btn = Rect::new(v_c3.right() - 154.0, v_c3.y + 60.0, 140.0, 26.0);
+
+        // --- Tab 2: Models ---
+        let m_c1 = Rect::new(p.x, p.y + 34.0, p.w, 114.0);
+        let pill_gap = 8.0;
+        let pill_w = (m_c1.w - 28.0 - pill_gap * 3.0) / 4.0;
+        let pill_h = 28.0;
+        let mut models_provider_pills = [Rect::ZERO; 8];
+        for (i, slot) in models_provider_pills.iter_mut().enumerate() {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            *slot = Rect::new(
+                m_c1.x + 14.0 + col * (pill_w + pill_gap),
+                m_c1.y + 34.0 + row * (pill_h + 8.0),
+                pill_w,
+                pill_h,
+            );
+        }
+        let m_c2 = Rect::new(p.x, m_c1.bottom() + 12.0, p.w, 114.0);
+        let models_name_apply_btn = Rect::new(m_c2.right() - 74.0, m_c2.y + 34.0, 60.0, 26.0);
+        let models_name_input = Rect::new(models_name_apply_btn.x - 8.0 - 230.0, m_c2.y + 34.0, 230.0, 26.0);
+        let m_c3 = Rect::new(p.x, m_c2.bottom() + 12.0, p.w, 120.0);
+        let models_key_input = Rect::new(m_c3.x + 14.0, m_c3.y + 80.0, m_c3.w - 118.0, 26.0);
+        let models_save_key_btn = Rect::new(m_c3.right() - 96.0, m_c3.y + 80.0, 82.0, 26.0);
+
+        // --- Tab 3: Safety ---
+        let s_c1 = Rect::new(p.x, p.y + 34.0, p.w, 184.0);
+        let safety_drive_toggle = Rect::new(s_c1.right() - 54.0, s_c1.y + 34.0, 40.0, 22.0);
+        let safety_ask_toggle = Rect::new(s_c1.right() - 54.0, s_c1.y + 70.0, 40.0, 22.0);
+        let safety_countdown_plus = Rect::new(s_c1.right() - 40.0, s_c1.y + 106.0, 26.0, 26.0);
+        let safety_countdown_minus = Rect::new(safety_countdown_plus.x - 46.0 - 26.0, s_c1.y + 106.0, 26.0, 26.0);
+        let s_tol_track = Rect::new(s_c1.right() - 14.0 - 228.0, s_c1.y + 144.0, 228.0, 26.0);
+        let st_w = s_tol_track.w / 3.0;
+        let safety_tolerance_segments = [
+            Rect::new(s_tol_track.x, s_tol_track.y, st_w, s_tol_track.h),
+            Rect::new(s_tol_track.x + st_w, s_tol_track.y, st_w, s_tol_track.h),
+            Rect::new(s_tol_track.x + st_w * 2.0, s_tol_track.y, st_w, s_tol_track.h),
+        ];
+
+        // --- Tab 4: Shortcuts ---
+        let k_c1 = Rect::new(p.x, p.y + 34.0, p.w, 174.0);
+        let k_c2 = Rect::new(p.x, k_c1.bottom() + 12.0, p.w, 110.0);
+        let shortcuts_check_btn = Rect::new(k_c2.right() - 146.0, k_c2.y + 68.0, 132.0, 26.0);
+
+        // --- Tab 5: Privacy ---
+        let pr_c1 = Rect::new(p.x, p.y + 34.0, p.w, 232.0);
+        let pr_scope_track = Rect::new(pr_c1.right() - 14.0 - 252.0, pr_c1.y + 34.0, 252.0, 26.0);
+        let prs_w = pr_scope_track.w / 2.0;
+        let privacy_scope_segments = [
+            Rect::new(pr_scope_track.x, pr_scope_track.y, prs_w, pr_scope_track.h),
+            Rect::new(pr_scope_track.x + prs_w, pr_scope_track.y, prs_w, pr_scope_track.h),
+        ];
+        let privacy_refresh_apps_btn = Rect::new(pr_c1.right() - 86.0, pr_c1.y + 68.0, 72.0, 22.0);
+        let mut privacy_app_rows = [Rect::ZERO; 5];
+        for (i, slot) in privacy_app_rows.iter_mut().enumerate() {
+            *slot = Rect::new(pr_c1.x + 14.0, pr_c1.y + 96.0 + i as f32 * 26.0, pr_c1.w - 28.0, 23.0);
+        }
+        let pr_c2 = Rect::new(p.x, pr_c1.bottom() + 12.0, p.w, 148.0);
+        let privacy_see_freefall_toggle = Rect::new(pr_c2.right() - 54.0, pr_c2.y + 34.0, 40.0, 22.0);
+        let privacy_remember_toggle = Rect::new(pr_c2.right() - 54.0, pr_c2.y + 68.0, 40.0, 22.0);
+        let privacy_clear_memory_btn = Rect::new(pr_c2.right() - 130.0, pr_c2.y + 106.0, 116.0, 26.0);
+
+        // --- Tab 6: About ---
+        let ab_c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
+        let ab_c2 = Rect::new(p.x, ab_c1.bottom() + 12.0, p.w, 130.0);
+        let about_check_updates_btn = Rect::new(ab_c2.x + 14.0, ab_c2.y + 84.0, 148.0, 28.0);
+
+        Self {
+            close_btn,
+            gen_mode_segments,
+            gen_speed_segments,
+            gen_show_buddy_toggle,
+            gen_follow_cursor_toggle,
+            gen_draw_enabled_toggle,
+            gen_draw_visible_toggle,
+            gen_autostart_toggle,
+            gen_rerun_onboarding_btn,
+            voice_tts_toggle,
+            voice_tts_engine_segments,
+            voice_test_reply_btn,
+            voice_stt_engine_segments,
+            voice_refresh_mic_btn,
+            models_provider_pills,
+            models_name_input,
+            models_name_apply_btn,
+            models_key_input,
+            models_save_key_btn,
+            safety_drive_toggle,
+            safety_ask_toggle,
+            safety_countdown_minus,
+            safety_countdown_plus,
+            safety_tolerance_segments,
+            shortcuts_check_btn,
+            privacy_scope_segments,
+            privacy_refresh_apps_btn,
+            privacy_app_rows,
+            privacy_see_freefall_toggle,
+            privacy_remember_toggle,
+            privacy_clear_memory_btn,
+            about_check_updates_btn,
+        }
+    }
+}
+
+fn draw_settings_card(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    card: Rect,
+    heading: &str,
+    palette: &Palette,
+) -> Result<(), String> {
+    fill_rounded(rt, card, 10.0, palette.surface_sunken)?;
+    stroke_rounded(rt, card, 10.0, palette.hairline, 0.8)?;
+    draw_text(
+        rt,
+        dwrite,
+        heading,
+        Rect::new(card.x + 14.0, card.y + 10.0, card.w - 28.0, 18.0),
+        Typography::CAPTION,
+        palette.accent_text,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )
+}
+
+fn draw_segmented_control(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    segments: &[Rect],
+    labels: &[&str],
+    selected_idx: usize,
+    disabled_idx: Option<usize>,
+    palette: &Palette,
+) -> Result<(), String> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let track = Rect::new(
+        segments[0].x,
+        segments[0].y,
+        segments[segments.len() - 1].right() - segments[0].x,
+        segments[0].h,
+    );
+    fill_rounded(rt, track, track.h * 0.5, palette.surface)?;
+    stroke_rounded(rt, track, track.h * 0.5, palette.hairline, 0.8)?;
+    for (i, (&seg, &label)) in segments.iter().zip(labels.iter()).enumerate() {
+        let is_active = i == selected_idx;
+        let is_disabled = disabled_idx == Some(i);
+        if is_active {
+            let pill = seg.inset(2.0, 2.0);
+            fill_rounded(rt, pill, pill.h * 0.5, palette.canopy)?;
+        }
+        let col = if is_disabled {
+            palette.ink3
+        } else if is_active {
+            Color::WHITE
+        } else {
+            palette.ink2
+        };
+        draw_text(
+            rt,
+            dwrite,
+            label,
+            seg,
+            Typography::CAPTION,
+            col,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_settings_button(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    palette: &Palette,
+) -> Result<(), String> {
+    if primary {
+        fill_rounded(rt, rect, 6.0, palette.canopy)?;
+        draw_text(
+            rt,
+            dwrite,
+            label,
+            rect,
+            Typography::CAPTION,
+            Color::WHITE,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )
+    } else {
+        fill_rounded(rt, rect, 6.0, palette.surface)?;
+        stroke_rounded(rt, rect, 6.0, palette.hairline_strong, 0.9)?;
+        draw_text(
+            rt,
+            dwrite,
+            label,
+            rect,
+            Typography::CAPTION,
+            palette.ink,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )
+    }
+}
+
+fn draw_settings_toggle_row(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    card: Rect,
+    toggle_rect: Rect,
+    label: &str,
+    on: bool,
+    palette: &Palette,
+) -> Result<(), String> {
+    draw_text(
+        rt,
+        dwrite,
+        label,
+        Rect::new(
+            card.x + 14.0,
+            toggle_rect.y,
+            (toggle_rect.x - card.x - 24.0).max(80.0),
+            toggle_rect.h,
+        ),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_toggle_switch(rt, toggle_rect, on, palette)
+}
+
+/// Renders the `700 x 520` DIP Settings window (`170` DIP left nav rail + all 7 distinct right panes).
 pub fn draw_settings(
     rt: &ID2D1RenderTarget,
     dwrite: &IDWriteFactory,
@@ -2659,8 +3198,9 @@ pub fn draw_settings(
     )?;
 
     let nav_names = ["General", "Voice", "Models", "Safety", "Shortcuts", "Privacy", "About"];
+    let active = state.active_section.min(nav_names.len() - 1);
     for (i, (r, name)) in layout.nav_items.iter().zip(nav_names.iter()).enumerate() {
-        let selected = i == state.active_section;
+        let selected = i == active;
         if selected {
             fill_rounded(rt, *r, 7.0, palette.canopy_soft)?;
             fill_rounded(rt, Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, palette.canopy)?;
@@ -2679,108 +3219,882 @@ pub fn draw_settings(
     }
 
     let p = layout.pane.inset(22.0, 18.0);
+    let geom = SettingsPaneGeometry::compute(layout);
+    let title = format!("Settings — {}", nav_names[active]);
     draw_text(
         rt,
         dwrite,
-        "Settings — Safety & OpenAI Models",
-        Rect::new(p.x, p.y, p.w, 26.0),
+        &title,
+        Rect::new(p.x, p.y, p.w - 74.0, 26.0),
         Typography::TITLE,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
+    draw_settings_button(rt, dwrite, geom.close_btn, "Close", false, palette)?;
 
-    // Card 1: Drive mode consent, Mouse & Action Speed, and confirmation safety.
-    let card1 = Rect::new(p.x, p.y + 34.0, p.w, 170.0);
-    fill_rounded(rt, card1, 10.0, palette.surface_sunken)?;
-    stroke_rounded(rt, card1, 10.0, palette.hairline, 0.8)?;
-    draw_text(
-        rt,
-        dwrite,
-        "Safety & Control",
-        Rect::new(card1.x + 14.0, card1.y + 10.0, card1.w - 28.0, 18.0),
-        Typography::CAPTION,
-        palette.accent_text,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    draw_text(
-        rt,
-        dwrite,
-        "Allow Drive mode (hardware mouse & keyboard)",
-        Rect::new(card1.x + 14.0, card1.y + 34.0, card1.w - 76.0, 22.0),
-        Typography::HEADLINE,
-        palette.ink,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    draw_toggle_switch(
-        rt,
-        Rect::new(card1.right() - 54.0, card1.y + 34.0, 40.0, 22.0),
-        state.settings.drive_consent,
-        palette,
-    )?;
+    match active {
+        0 => draw_settings_general(rt, dwrite, p, &geom, state, palette),
+        1 => draw_settings_voice(rt, dwrite, p, &geom, state, palette),
+        2 => draw_settings_models(rt, dwrite, p, &geom, state, palette),
+        3 => draw_settings_safety(rt, dwrite, p, &geom, state, palette),
+        4 => draw_settings_shortcuts(rt, dwrite, p, &geom, state, palette),
+        5 => draw_settings_privacy(rt, dwrite, p, &geom, state, palette),
+        _ => draw_settings_about(rt, dwrite, p, &geom, state, palette),
+    }
+}
 
-    // Mouse & Action Speed 3-way segmented pill (`Deliberate` | `Balanced` | `Fast`).
-    let speed_y = card1.y + 66.0;
-    let seg_track_w = 228.0;
-    let seg_track_h = 26.0;
-    let seg_track = Rect::new(card1.right() - 14.0 - seg_track_w, speed_y, seg_track_w, seg_track_h);
+fn draw_settings_general(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 108.0);
+    draw_settings_card(rt, dwrite, c1, "Mode & Speed", palette)?;
     draw_text(
         rt,
         dwrite,
-        "Mouse & Action Speed",
-        Rect::new(
-            card1.x + 14.0,
-            speed_y,
-            (seg_track.x - card1.x - 24.0).max(80.0),
-            seg_track_h,
-        ),
+        "Input Mode",
+        Rect::new(c1.x + 14.0, geom.gen_mode_segments[0].y, 160.0, 26.0),
         Typography::CALLOUT,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    fill_rounded(rt, seg_track, seg_track_h * 0.5, palette.surface)?;
-    stroke_rounded(rt, seg_track, seg_track_h * 0.5, palette.hairline, 0.8)?;
-    let speeds = [
-        (FlightSpeed::Slow, "Deliberate"),
-        (FlightSpeed::Normal, "Balanced"),
-        (FlightSpeed::Fast, "Fast"),
+    let mode_idx = match state.settings.mode {
+        Mode::DryRun => 0,
+        Mode::Background => 1,
+        Mode::Drive => 2,
+        Mode::Guide => 3,
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.gen_mode_segments,
+        &["Dry-run", "Background", "Drive", "Guide"],
+        mode_idx,
+        (!state.settings.drive_consent).then_some(2),
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Mouse & Action Speed",
+        Rect::new(c1.x + 14.0, geom.gen_speed_segments[0].y, 190.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let spd_idx = match state.settings.speed {
+        FlightSpeed::Slow => 0,
+        FlightSpeed::Normal => 1,
+        FlightSpeed::Fast => 2,
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.gen_speed_segments,
+        &["Deliberate", "Balanced", "Fast"],
+        spd_idx,
+        None,
+        palette,
+    )?;
+
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 164.0);
+    draw_settings_card(rt, dwrite, c2, "Companion & Drawings", palette)?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.gen_show_buddy_toggle,
+        "Show the buddy",
+        state.settings.show_buddy,
+        palette,
+    )?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.gen_follow_cursor_toggle,
+        "Follow cursor when idle",
+        state.settings.follow_cursor,
+        palette,
+    )?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.gen_draw_enabled_toggle,
+        "Let Freefall draw on screen",
+        state.settings.draw_enabled,
+        palette,
+    )?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.gen_draw_visible_toggle,
+        "Let model see drawings",
+        state.settings.draw_visible,
+        palette,
+    )?;
+
+    let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 102.0);
+    draw_settings_card(rt, dwrite, c3, "Startup & Setup", palette)?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c3,
+        geom.gen_autostart_toggle,
+        "Open Freefall at Windows sign-in (HKCU\\...\\Run)",
+        state.settings.open_at_login,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "First-run walkthrough & permissions",
+        Rect::new(c3.x + 14.0, geom.gen_rerun_onboarding_btn.y, 260.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(
+        rt,
+        dwrite,
+        geom.gen_rerun_onboarding_btn,
+        "Run onboarding again",
+        false,
+        palette,
+    )
+}
+
+fn draw_settings_voice(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
+    draw_settings_card(rt, dwrite, c1, "Spoken Replies (TTS)", palette)?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c1,
+        geom.voice_tts_toggle,
+        "Speak replies (TTS)",
+        state.settings.tts_enabled,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "TTS Engine",
+        Rect::new(c1.x + 14.0, geom.voice_tts_engine_segments[0].y, 140.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let tts_idx = if !state.settings.tts_enabled {
+        0
+    } else {
+        match state.settings.tts_engine {
+            TtsEngine::WindowsSpeech => 1,
+            TtsEngine::OpenAi => 2,
+        }
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.voice_tts_engine_segments,
+        &["Off", "Windows Speech", "OpenAI"],
+        tts_idx,
+        None,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Verify audio playback on default output device",
+        Rect::new(c1.x + 14.0, geom.voice_test_reply_btn.y, 280.0, 26.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(
+        rt,
+        dwrite,
+        geom.voice_test_reply_btn,
+        "Play a test reply",
+        true,
+        palette,
+    )?;
+
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 106.0);
+    draw_settings_card(rt, dwrite, c2, "Speech-to-Text (STT)", palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        "STT Engine",
+        Rect::new(c2.x + 14.0, geom.voice_stt_engine_segments[0].y, 160.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let stt_idx = match state.settings.stt_engine {
+        SttEngine::Cloud => 0,
+        SttEngine::LocalWhisper => 1,
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.voice_stt_engine_segments,
+        &["Cloud OpenAI", "Local Whisper"],
+        stt_idx,
+        None,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Active STT model",
+        Rect::new(c2.x + 14.0, c2.y + 72.0, 140.0, 20.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        &state.settings.stt_model,
+        Rect::new(c2.x + 160.0, c2.y + 72.0, c2.w - 174.0, 20.0),
+        Typography::MONO_STRONG,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 98.0);
+    draw_settings_card(rt, dwrite, c3, "Microphone (WASAPI)", palette)?;
+    let mic_ok = state.mic_status.to_ascii_lowercase().contains("ready");
+    fill_circle(
+        rt,
+        c3.x + 20.0,
+        c3.y + 44.0,
+        4.5,
+        if mic_ok { palette.landed } else { palette.hold },
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        &state.mic_status,
+        Rect::new(c3.x + 32.0, c3.y + 33.0, c3.w - 46.0, 22.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(
+        rt,
+        dwrite,
+        geom.voice_refresh_mic_btn,
+        "Refresh Mic Status",
+        false,
+        palette,
+    )
+}
+
+fn draw_settings_models(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let preset = state.settings.provider.preset();
+
+    // Card 1: 8-provider switcher grid (4x2).
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 114.0);
+    draw_settings_card(rt, dwrite, c1, "AI Provider (restarts bundled brain)", palette)?;
+    let short_names = [
+        "OpenAI",
+        "Anthropic",
+        "Gemini",
+        "OpenRouter",
+        "DeepSeek",
+        "Ollama",
+        "ChatGPT Plan",
+        "Demo",
     ];
-    let seg_w = seg_track.w / 3.0;
-    for (i, (spd, label)) in speeds.iter().enumerate() {
-        let seg = Rect::new(seg_track.x + i as f32 * seg_w, seg_track.y, seg_w, seg_track.h);
-        let is_active = state.settings.speed == *spd;
-        if is_active {
-            let pill = seg.inset(2.0, 2.0);
-            fill_rounded(rt, pill, pill.h * 0.5, palette.canopy)?;
+    for (i, (&prov, &label)) in ProviderId::ALL.iter().zip(short_names.iter()).enumerate() {
+        let r = geom.models_provider_pills[i];
+        let active = state.settings.provider == prov;
+        fill_rounded(rt, r, 7.0, if active { palette.canopy } else { palette.surface })?;
+        if !active {
+            stroke_rounded(rt, r, 7.0, palette.hairline_strong, 0.8)?;
         }
         draw_text(
             rt,
             dwrite,
             label,
-            seg,
+            r,
             Typography::CAPTION,
-            if is_active { Color::WHITE } else { palette.ink2 },
+            if active { Color::WHITE } else { palette.ink },
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
     }
 
+    // Card 2: Editable model name + data recipient + brain endpoint.
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 114.0);
+    draw_settings_card(
+        rt,
+        dwrite,
+        c2,
+        &format!("Model & Endpoint ({})", preset.display_name),
+        palette,
+    )?;
     draw_text(
         rt,
         dwrite,
-        &format!(
-            "Confirm countdown: {} s · Esc twice always stops immediately",
-            state.settings.confirm_countdown_s
+        "Model name",
+        Rect::new(c2.x + 14.0, geom.models_name_input.y, 120.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    fill_rounded(rt, geom.models_name_input, 6.0, palette.surface)?;
+    stroke_rounded(
+        rt,
+        geom.models_name_input,
+        6.0,
+        if state.model_focused {
+            palette.canopy
+        } else {
+            palette.hairline_strong
+        },
+        if state.model_focused { 1.4 } else { 0.9 },
+    )?;
+    let model_display = if state.model_focused {
+        format!("{}|", state.model_draft)
+    } else if state.model_draft.is_empty() {
+        state.settings.model.clone()
+    } else {
+        state.model_draft.clone()
+    };
+    draw_text(
+        rt,
+        dwrite,
+        &model_display,
+        geom.models_name_input.inset(8.0, 0.0),
+        Typography::MONO_STRONG,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(rt, dwrite, geom.models_name_apply_btn, "Apply", false, palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        &format!("Data goes to: {}", preset.data_recipient),
+        Rect::new(c2.x + 14.0, c2.y + 68.0, c2.w - 28.0, 18.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        &format!("Brain endpoint: {}", state.settings.brain_url),
+        Rect::new(c2.x + 14.0, c2.y + 88.0, c2.w - 28.0, 18.0),
+        Typography::MONO,
+        palette.ink3,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // Card 3: Multi-provider Windows Credential Manager input + Save Key.
+    let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 120.0);
+    draw_settings_card(rt, dwrite, c3, "Windows Credential Manager", palette)?;
+    if let Some(cred_key) = provider_cred_key(state.settings.provider) {
+        let target = format!("Freefall:{cred_key}");
+        draw_text(
+            rt,
+            dwrite,
+            &target,
+            Rect::new(c3.x + 14.0, c3.y + 32.0, c3.w - 28.0, 18.0),
+            Typography::MONO_STRONG,
+            palette.ink,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        draw_text(
+            rt,
+            dwrite,
+            if state.provider_key_saved {
+                "Stored securely in Credential Vault ✓ (never written to disk)"
+            } else {
+                "No API key stored for this provider — paste below and click Save Key"
+            },
+            Rect::new(c3.x + 14.0, c3.y + 52.0, c3.w - 28.0, 18.0),
+            Typography::CAPTION,
+            if state.provider_key_saved {
+                palette.landed_text
+            } else {
+                palette.hold
+            },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        fill_rounded(rt, geom.models_key_input, 6.0, palette.surface)?;
+        stroke_rounded(
+            rt,
+            geom.models_key_input,
+            6.0,
+            if state.key_focused {
+                palette.canopy
+            } else {
+                palette.hairline_strong
+            },
+            if state.key_focused { 1.4 } else { 0.9 },
+        )?;
+        let (display, is_placeholder) =
+            mask_secret_display(&state.key_draft, state.provider_key_saved, state.key_focused, cred_key);
+        draw_text(
+            rt,
+            dwrite,
+            &display,
+            geom.models_key_input.inset(8.0, 0.0),
+            Typography::CAPTION,
+            if is_placeholder { palette.ink3 } else { palette.ink },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        draw_settings_button(rt, dwrite, geom.models_save_key_btn, "Save Key", true, palette)
+    } else {
+        draw_text(
+            rt,
+            dwrite,
+            &format!(
+                "{} does not require an API key in Credential Manager.",
+                preset.display_name
+            ),
+            Rect::new(c3.x + 14.0, c3.y + 42.0, c3.w - 28.0, 22.0),
+            Typography::CALLOUT,
+            palette.landed_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        draw_text(
+            rt,
+            dwrite,
+            "Select OpenAI, Anthropic, Gemini, OpenRouter, or DeepSeek above to manage cloud API keys.",
+            Rect::new(c3.x + 14.0, c3.y + 70.0, c3.w - 28.0, 32.0),
+            Typography::CAPTION,
+            palette.ink2,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        )
+    }
+}
+
+fn draw_settings_safety(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 184.0);
+    draw_settings_card(rt, dwrite, c1, "Safety & Control", palette)?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c1,
+        geom.safety_drive_toggle,
+        "Allow Drive mode (hardware mouse & keyboard)",
+        state.settings.drive_consent,
+        palette,
+    )?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c1,
+        geom.safety_ask_toggle,
+        "Ask before sending, deleting, paying",
+        state.ask_before_acting,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Confirmation countdown",
+        Rect::new(c1.x + 14.0, geom.safety_countdown_minus.y, 220.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(rt, dwrite, geom.safety_countdown_minus, "−", false, palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        &format!("{} s", state.settings.confirm_countdown_s),
+        Rect::new(
+            geom.safety_countdown_minus.right(),
+            geom.safety_countdown_minus.y,
+            46.0,
+            26.0,
         ),
-        Rect::new(card1.x + 14.0, card1.y + 102.0, card1.w - 28.0, 20.0),
+        Typography::MONO_STRONG,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(rt, dwrite, geom.safety_countdown_plus, "+", false, palette)?;
+
+    draw_text(
+        rt,
+        dwrite,
+        "Pointer tolerance",
+        Rect::new(c1.x + 14.0, geom.safety_tolerance_segments[0].y, 180.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let tol_idx = match state.settings.pointer_tolerance {
+        PointerTolerance::Standard => 0,
+        PointerTolerance::Generous => 1,
+        PointerTolerance::Strict => 2,
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.safety_tolerance_segments,
+        &["Standard", "Generous", "Strict"],
+        tol_idx,
+        None,
+        palette,
+    )?;
+
+    // Card 2: Always-on Esc twice kill switch badge.
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 96.0);
+    draw_settings_card(rt, dwrite, c2, "Emergency Stop", palette)?;
+    let badge = Rect::new(c2.x + 14.0, c2.y + 34.0, 168.0, 24.0);
+    fill_rounded(rt, badge, 12.0, palette.landed.with_alpha(0.18))?;
+    draw_text(
+        rt,
+        dwrite,
+        "Esc twice — Always On",
+        badge,
+        Typography::CAPTION,
+        palette.landed_text,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Press Esc twice at any time to immediately release input, cancel confirmations, and stop Freefall.",
+        Rect::new(c2.x + 14.0, c2.y + 62.0, c2.w - 28.0, 28.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true,
+    )?;
+
+    // Card 3: Security invariants.
+    let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 92.0);
+    draw_settings_card(rt, dwrite, c3, "Built-in Protection", palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        "ConfirmPill enforces a 0.5 s settle window, rejects synthetic SendInput clicks, and never accepts Return. Admin windows are isolated by Windows UIPI.",
+        Rect::new(c3.x + 14.0, c3.y + 34.0, c3.w - 28.0, 48.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true,
+    )
+}
+
+fn draw_settings_shortcuts(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 174.0);
+    draw_settings_card(rt, dwrite, c1, "Global Shortcuts", palette)?;
+    let rows = [
+        ("Push to talk", state.settings.hotkey_ptt.as_str()),
+        ("Command bar", state.settings.hotkey_open.as_str()),
+        ("Voice / Text toggle", state.settings.hotkey_voice_toggle.as_str()),
+        ("Stop immediately", "Esc × 2"),
+    ];
+    for (i, (label, key)) in rows.iter().enumerate() {
+        let ry = c1.y + 36.0 + i as f32 * 32.0;
+        draw_text(
+            rt,
+            dwrite,
+            label,
+            Rect::new(c1.x + 14.0, ry, 240.0, 24.0),
+            Typography::CALLOUT,
+            palette.ink,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let cap = Rect::new(c1.right() - 144.0, ry, 130.0, 24.0);
+        fill_rounded(rt, cap, 6.0, palette.surface)?;
+        stroke_rounded(rt, cap, 6.0, palette.hairline_strong, 0.9)?;
+        draw_text(
+            rt,
+            dwrite,
+            key,
+            cap,
+            Typography::MONO_STRONG,
+            palette.ink,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 110.0);
+    draw_settings_card(rt, dwrite, c2, "Hotkey Conflict Check", palette)?;
+    let has_conflict = state.hotkey_status.to_ascii_lowercase().contains("conflict")
+        && !state.hotkey_status.to_ascii_lowercase().contains("no conflict");
+    fill_circle(
+        rt,
+        c2.x + 20.0,
+        c2.y + 44.0,
+        4.5,
+        if has_conflict { palette.hold } else { palette.landed },
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        &state.hotkey_status,
+        Rect::new(c2.x + 32.0, c2.y + 33.0, c2.w - 46.0, 22.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(rt, dwrite, geom.shortcuts_check_btn, "Check Conflicts", true, palette)
+}
+
+fn draw_settings_privacy(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 232.0);
+    draw_settings_card(rt, dwrite, c1, "Capture Scope", palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        "Share scope",
+        Rect::new(c1.x + 14.0, geom.privacy_scope_segments[0].y, 160.0, 26.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let (scope_idx, selected_app) = match &state.settings.capture_scope {
+        CaptureScopeSetting::FullScreen => (0, None),
+        CaptureScopeSetting::PrivateApp(app) => (1, Some(app.as_str())),
+    };
+    draw_segmented_control(
+        rt,
+        dwrite,
+        &geom.privacy_scope_segments,
+        &["Whole screen", "Private: one app"],
+        scope_idx,
+        None,
+        palette,
+    )?;
+
+    draw_text(
+        rt,
+        dwrite,
+        "Running apps (WindowsTerminal refused in Private mode)",
+        Rect::new(c1.x + 14.0, geom.privacy_refresh_apps_btn.y, 360.0, 22.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(rt, dwrite, geom.privacy_refresh_apps_btn, "Refresh", false, palette)?;
+
+    if state.running_apps.is_empty() {
+        draw_text(
+            rt,
+            dwrite,
+            "No eligible windows found — click Refresh to scan running apps.",
+            Rect::new(c1.x + 14.0, c1.y + 106.0, c1.w - 28.0, 24.0),
+            Typography::CAPTION,
+            palette.ink3,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    } else {
+        for (i, row_rect) in geom.privacy_app_rows.iter().enumerate() {
+            let Some(app) = state.running_apps.get(i) else {
+                break;
+            };
+            let is_sel = selected_app.is_some_and(|s| s.eq_ignore_ascii_case(app));
+            fill_rounded(
+                rt,
+                *row_rect,
+                6.0,
+                if is_sel { palette.canopy_soft } else { palette.surface },
+            )?;
+            stroke_rounded(
+                rt,
+                *row_rect,
+                6.0,
+                if is_sel { palette.canopy } else { palette.hairline },
+                0.8,
+            )?;
+            let label = if is_sel {
+                format!("✓  {app}  (Private mode target)")
+            } else {
+                app.clone()
+            };
+            draw_text(
+                rt,
+                dwrite,
+                &label,
+                row_rect.inset(10.0, 0.0),
+                Typography::CAPTION,
+                if is_sel { palette.accent_text } else { palette.ink },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+        }
+    }
+
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 148.0);
+    draw_settings_card(rt, dwrite, c2, "Visibility & Memory", palette)?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.privacy_see_freefall_toggle,
+        "Let model see Freefall (WDA_EXCLUDEFROMCAPTURE)",
+        state.settings.let_model_see_freefall,
+        palette,
+    )?;
+    draw_settings_toggle_row(
+        rt,
+        dwrite,
+        c2,
+        geom.privacy_remember_toggle,
+        "Remember recent tasks",
+        state.settings.remember_tasks,
+        palette,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "Clear planner memory sent to the brain",
+        Rect::new(c2.x + 14.0, geom.privacy_clear_memory_btn.y, 280.0, 26.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_settings_button(
+        rt,
+        dwrite,
+        geom.privacy_clear_memory_btn,
+        "Clear Memory",
+        false,
+        palette,
+    )
+}
+
+fn draw_settings_about(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    p: Rect,
+    geom: &SettingsPaneGeometry,
+    state: &SettingsVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
+    draw_settings_card(rt, dwrite, c1, "Application", palette)?;
+    draw_text(
+        rt,
+        dwrite,
+        &format!("freefall-app {}", env!("CARGO_PKG_VERSION")),
+        Rect::new(c1.x + 14.0, c1.y + 34.0, c1.w - 28.0, 24.0),
+        Typography::TITLE,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    draw_text(
+        rt,
+        dwrite,
+        "MIT License · Native Direct2D 1.1 · Windows 11 Mica/Acrylic · WASAPI · WGC",
+        Rect::new(c1.x + 14.0, c1.y + 64.0, c1.w - 28.0, 20.0),
         Typography::CALLOUT,
         palette.ink2,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2790,51 +4104,249 @@ pub fn draw_settings(
     draw_text(
         rt,
         dwrite,
-        "Open Freefall at Windows sign-in (HKCU\\...\\Run)",
-        Rect::new(card1.x + 14.0, card1.y + 132.0, card1.w - 76.0, 22.0),
-        Typography::CALLOUT,
-        palette.ink,
+        "Protocol v1 over local loopback · Signed GitHub updates verified with Ed25519 + SHA-256",
+        Rect::new(c1.x + 14.0, c1.y + 92.0, c1.w - 28.0, 36.0),
+        Typography::CAPTION,
+        palette.ink3,
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    draw_toggle_switch(
-        rt,
-        Rect::new(card1.right() - 54.0, card1.y + 132.0, 40.0, 22.0),
-        state.settings.open_at_login,
-        palette,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true,
     )?;
 
-    // Card 2: OpenAI Decision & Voice models + Windows Credential Manager status.
-    let card2 = Rect::new(p.x, card1.bottom() + 14.0, p.w, 156.0);
-    fill_rounded(rt, card2, 10.0, palette.surface_sunken)?;
-    stroke_rounded(rt, card2, 10.0, palette.hairline, 0.8)?;
+    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 130.0);
+    draw_settings_card(rt, dwrite, c2, "Software Updates", palette)?;
     draw_text(
         rt,
         dwrite,
-        "Models & Voice (OpenAI)",
-        Rect::new(card2.x + 14.0, card2.y + 10.0, card2.w - 28.0, 18.0),
+        &state.update_status,
+        Rect::new(c2.x + 14.0, c2.y + 34.0, c2.w - 28.0, 42.0),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true,
+    )?;
+    draw_settings_button(
+        rt,
+        dwrite,
+        geom.about_check_updates_btn,
+        "Check for Updates",
+        true,
+        palette,
+    )
+}
+
+// ------------------------------------------------------------------ History (`780x520` DIP)
+
+#[derive(Debug, Clone, Default)]
+pub struct HistoryVisualState {
+    pub search_query: String,
+    pub search_focused: bool,
+    pub now_epoch_s: i64,
+    pub tasks: Vec<TaskRecord>,
+    pub selected_index: usize,
+}
+
+/// One clickable row in the History window's left task list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistoryRowHit {
+    pub task_index: usize,
+    pub rect: Rect,
+}
+
+/// Computes the visible grouped task rows in the History left rail (`Today` / `Yesterday` / `Earlier`).
+pub fn history_list_rows(
+    layout: &HistoryLayout,
+    tasks: &[TaskRecord],
+    query: &str,
+    now_epoch_s: i64,
+) -> Vec<(Option<DayGroup>, HistoryRowHit)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut y = layout.list_area.y;
+    let mut last_group: Option<DayGroup> = None;
+
+    for (idx, rec) in tasks.iter().enumerate() {
+        if !q.is_empty() && !rec.title.to_ascii_lowercase().contains(&q) {
+            continue;
+        }
+        let group = DayGroup::classify(rec.started_at_epoch_s, now_epoch_s);
+        let header = if last_group != Some(group) {
+            last_group = Some(group);
+            if y + 20.0 > layout.list_area.bottom() {
+                break;
+            }
+            y += 20.0;
+            Some(group)
+        } else {
+            None
+        };
+        if y + 36.0 > layout.list_area.bottom() {
+            break;
+        }
+        let rect = Rect::new(layout.list_area.x, y, layout.list_area.w, 34.0);
+        out.push((header, HistoryRowHit { task_index: idx, rect }));
+        y = rect.bottom() + 4.0;
+    }
+    out
+}
+
+/// Close button rectangle in the top-right corner of the History detail pane.
+pub fn history_close_btn_rect(layout: &HistoryLayout) -> Rect {
+    Rect::new(layout.detail_pane.right() - 20.0 - 64.0, 16.0, 64.0, 26.0)
+}
+
+/// Renders the `780 x 520` DIP History window with day-grouped task list, 6-clock stacked horizontal bar
+/// (`See`/`Send`/`Think`/`Act`/`App`/`Check`), per-step breakdown, `Replay in Dry-run`, and `Copy log`.
+pub fn draw_history(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    layout: &HistoryLayout,
+    state: &HistoryVisualState,
+    palette: &Palette,
+) -> Result<(), String> {
+    fill_rounded(rt, layout.window, 0.0, palette.surface)?;
+    fill_rounded(rt, layout.list_rail, 0.0, palette.surface_sunken)?;
+    fill_rounded(
+        rt,
+        Rect::new(layout.list_rail.right(), 0.0, 1.0, layout.window.h),
+        0.0,
+        palette.hairline,
+    )?;
+
+    // Search box in left rail.
+    fill_rounded(rt, layout.search_box, 7.0, palette.surface)?;
+    stroke_rounded(
+        rt,
+        layout.search_box,
+        7.0,
+        if state.search_focused {
+            palette.canopy
+        } else {
+            palette.hairline_strong
+        },
+        if state.search_focused { 1.3 } else { 0.8 },
+    )?;
+    let (search_text, search_col) = if state.search_query.is_empty() {
+        (
+            if state.search_focused {
+                "Search tasks…|"
+            } else {
+                "Search tasks…"
+            },
+            palette.ink3,
+        )
+    } else {
+        (state.search_query.as_str(), palette.ink)
+    };
+    draw_text(
+        rt,
+        dwrite,
+        search_text,
+        layout.search_box.inset(10.0, 0.0),
         Typography::CAPTION,
-        palette.accent_text,
+        search_col,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    let rows = [
-        ("Decision model", state.settings.model.as_str()),
-        ("Voice STT model", state.settings.stt_model.as_str()),
-        ("Voice TTS model", state.settings.tts_model.as_str()),
-        ("Brain endpoint", state.settings.brain_url.as_str()),
-    ];
-    for (i, (k, v)) in rows.iter().enumerate() {
-        let ry = card2.y + 34.0 + i as f32 * 25.0;
+
+    // Left rail grouped task list (`Today` / `Yesterday` / `Earlier`).
+    let rows = history_list_rows(layout, &state.tasks, &state.search_query, state.now_epoch_s);
+    if rows.is_empty() {
         draw_text(
             rt,
             dwrite,
-            k,
-            Rect::new(card2.x + 14.0, ry, 140.0, 20.0),
-            Typography::CALLOUT,
-            palette.ink2,
+            "No tasks recorded yet.",
+            Rect::new(
+                layout.list_area.x + 8.0,
+                layout.list_area.y + 12.0,
+                layout.list_area.w - 16.0,
+                24.0,
+            ),
+            Typography::CAPTION,
+            palette.ink3,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    } else {
+        for (header, hit) in &rows {
+            if let Some(group) = header {
+                let g_label = match group {
+                    DayGroup::Today => "TODAY",
+                    DayGroup::Yesterday => "YESTERDAY",
+                    DayGroup::Earlier => "EARLIER",
+                };
+                draw_text(
+                    rt,
+                    dwrite,
+                    g_label,
+                    Rect::new(hit.rect.x + 8.0, hit.rect.y - 18.0, hit.rect.w - 16.0, 16.0),
+                    Typography::CAPTION,
+                    palette.ink3,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                )?;
+            }
+            let rec = &state.tasks[hit.task_index];
+            let selected = hit.task_index == state.selected_index;
+            if selected {
+                fill_rounded(rt, hit.rect, 7.0, palette.canopy_soft)?;
+                fill_rounded(
+                    rt,
+                    Rect::new(hit.rect.x, hit.rect.y + 7.0, 3.0, hit.rect.h - 14.0),
+                    1.5,
+                    palette.canopy,
+                )?;
+            }
+            let dot_col = match rec.status {
+                TaskStatus::Done => palette.landed,
+                TaskStatus::Running => palette.canopy,
+                TaskStatus::Failed => palette.cutaway,
+                TaskStatus::Stopped => palette.hold,
+            };
+            fill_circle(rt, hit.rect.x + 14.0, hit.rect.y + hit.rect.h * 0.5, 3.5, dot_col)?;
+            draw_text(
+                rt,
+                dwrite,
+                &rec.title,
+                Rect::new(hit.rect.x + 24.0, hit.rect.y, hit.rect.w - 64.0, hit.rect.h),
+                Typography::CAPTION,
+                if selected { palette.accent_text } else { palette.ink },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            draw_text(
+                rt,
+                dwrite,
+                &format!("{:.1}s", rec.duration_s),
+                Rect::new(hit.rect.right() - 40.0, hit.rect.y, 34.0, hit.rect.h),
+                Typography::MONO,
+                palette.ink3,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+        }
+    }
+
+    // Right detail pane header + Close button.
+    let dp = layout.detail_pane;
+    let pad = 20.0;
+    let close_btn = history_close_btn_rect(layout);
+    draw_settings_button(rt, dwrite, close_btn, "Close", false, palette)?;
+
+    let Some(task) = state.tasks.get(state.selected_index) else {
+        draw_text(
+            rt,
+            dwrite,
+            "Task History",
+            Rect::new(dp.x + pad, 16.0, dp.w - 110.0, 26.0),
+            Typography::TITLE,
+            palette.ink,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -2842,52 +4354,202 @@ pub fn draw_settings(
         draw_text(
             rt,
             dwrite,
-            v,
-            Rect::new(card2.x + 160.0, ry, card2.w - 174.0, 20.0),
-            Typography::MONO_STRONG,
-            palette.ink,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
+            "Ask Freefall from the Command Bar or Popover to see 6-clock timing breakdowns here.",
+            Rect::new(dp.x + pad, 64.0, dp.w - 2.0 * pad, 44.0),
+            Typography::CALLOUT,
+            palette.ink2,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
         )?;
-    }
+        return Ok(());
+    };
 
-    // Credential Manager status bar.
-    let card3 = Rect::new(p.x, card2.bottom() + 14.0, p.w, 68.0);
-    fill_rounded(rt, card3, 10.0, palette.surface_sunken)?;
-    stroke_rounded(rt, card3, 10.0, palette.hairline, 0.8)?;
     draw_text(
         rt,
         dwrite,
-        "Windows Credential Manager",
-        Rect::new(card3.x + 14.0, card3.y + 10.0, 240.0, 20.0),
+        &task.title,
+        Rect::new(dp.x + pad, 16.0, dp.w - 110.0, 26.0),
+        Typography::TITLE,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // Mode pill + status + total duration.
+    let mode_pill = Rect::new(dp.x + pad, 50.0, 82.0, 22.0);
+    fill_rounded(rt, mode_pill, 11.0, palette.canopy_soft)?;
+    draw_text(
+        rt,
+        dwrite,
+        mode_display_name(task.mode),
+        mode_pill,
+        Typography::CAPTION,
+        palette.accent_text,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let status_label = match task.status {
+        TaskStatus::Running => "Running",
+        TaskStatus::Done => "Completed",
+        TaskStatus::Failed => "Failed",
+        TaskStatus::Stopped => "Stopped",
+    };
+    draw_text(
+        rt,
+        dwrite,
+        &format!(
+            "{status_label} · {:.2}s total · {} step(s)",
+            task.duration_s,
+            task.steps.len()
+        ),
+        Rect::new(mode_pill.right() + 10.0, 50.0, dp.w - 132.0, 22.0),
+        Typography::CALLOUT,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // 6-Clock Stacked Horizontal Bar (`See` | `Send` | `Think` | `Act` | `App` | `Check`).
+    draw_text(
+        rt,
+        dwrite,
+        "6-Clock Latency Breakdown",
+        Rect::new(dp.x + pad, 92.0, dp.w - 2.0 * pad, 20.0),
         Typography::HEADLINE,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_text(
-        rt,
-        dwrite,
-        if state.openai_key_saved {
-            "Freefall:OPENAI_API_KEY stored securely in Credential Vault"
-        } else {
-            "No API key stored — add one to enable cloud models"
-        },
-        Rect::new(card3.x + 14.0, card3.y + 34.0, card3.w - 28.0, 20.0),
-        Typography::CAPTION,
-        if state.openai_key_saved {
-            palette.landed_text
-        } else {
-            palette.hold
-        },
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
 
-    Ok(())
+    let clock_colors = [
+        palette.sky,         // See
+        palette.canopy_hi,   // Send
+        palette.canopy,      // Think
+        palette.landed,      // Act
+        palette.hold,        // App
+        palette.accent_text, // Check
+    ];
+    let clock_names = ["See", "Send", "Think", "Act", "App", "Check"];
+    let clock_ms = [
+        task.clocks.see_ms,
+        task.clocks.send_ms,
+        task.clocks.think_ms,
+        task.clocks.act_ms,
+        task.clocks.app_ms,
+        task.clocks.check_ms,
+    ];
+
+    fill_rounded(rt, layout.clock_bar, 6.0, palette.surface_sunken)?;
+    for (i, &seg) in layout.clock_segments.iter().enumerate() {
+        if seg.w > 0.5 {
+            fill_rounded(rt, seg, 3.0, clock_colors[i])?;
+        }
+    }
+    stroke_rounded(rt, layout.clock_bar, 6.0, palette.hairline, 0.8)?;
+
+    // Legend row beneath clock bar.
+    let leg_w = layout.clock_bar.w / 6.0;
+    let leg_y = layout.clock_bar.bottom() + 8.0;
+    for i in 0..6 {
+        let lx = layout.clock_bar.x + i as f32 * leg_w;
+        fill_circle(rt, lx + 4.0, leg_y + 8.0, 3.5, clock_colors[i])?;
+        draw_text(
+            rt,
+            dwrite,
+            &format!("{} {}ms", clock_names[i], clock_ms[i]),
+            Rect::new(lx + 11.0, leg_y, leg_w - 12.0, 16.0),
+            Typography::CAPTION,
+            palette.ink2,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+
+    // Per-step timeline with mini 6-clock stacked bars.
+    let steps_top = leg_y + 28.0;
+    let steps_bottom = layout.replay_btn.y - 14.0;
+    let steps_card = Rect::new(
+        dp.x + pad,
+        steps_top,
+        dp.w - 2.0 * pad,
+        (steps_bottom - steps_top).max(60.0),
+    );
+    draw_settings_card(rt, dwrite, steps_card, "Steps", palette)?;
+
+    if task.steps.is_empty() {
+        draw_text(
+            rt,
+            dwrite,
+            "No step details recorded for this task.",
+            Rect::new(steps_card.x + 14.0, steps_card.y + 36.0, steps_card.w - 28.0, 22.0),
+            Typography::CAPTION,
+            palette.ink3,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    } else {
+        let mut sy = steps_card.y + 34.0;
+        for step in &task.steps {
+            if sy + 36.0 > steps_card.bottom() - 8.0 {
+                break;
+            }
+            let dot_col = match step.status {
+                StepStatus::Done => palette.landed,
+                StepStatus::Active => palette.canopy,
+                StepStatus::Waiting => palette.hold,
+                StepStatus::Failed => palette.cutaway,
+                StepStatus::Todo => palette.ink3,
+            };
+            fill_circle(rt, steps_card.x + 20.0, sy + 9.0, 3.5, dot_col)?;
+            draw_text(
+                rt,
+                dwrite,
+                &step.label,
+                Rect::new(steps_card.x + 32.0, sy, steps_card.w - 104.0, 18.0),
+                Typography::CALLOUT,
+                palette.ink,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+            draw_text(
+                rt,
+                dwrite,
+                &format!("{} ms", step.duration_ms),
+                Rect::new(steps_card.right() - 72.0, sy, 58.0, 18.0),
+                Typography::MONO,
+                palette.ink2,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
+
+            // Mini 6-clock bar for this step.
+            let mini_bar = Rect::new(steps_card.x + 32.0, sy + 21.0, steps_card.w - 46.0, 6.0);
+            fill_rounded(rt, mini_bar, 3.0, palette.surface)?;
+            let fracs = step.clocks.fractions();
+            let mut mx = mini_bar.x;
+            for (ci, &frac) in fracs.iter().enumerate() {
+                let sw = (frac.clamp(0.0, 1.0) * mini_bar.w).min(mini_bar.right() - mx);
+                if sw > 0.5 {
+                    fill_rounded(rt, Rect::new(mx, mini_bar.y, sw, mini_bar.h), 2.0, clock_colors[ci])?;
+                    mx += sw;
+                }
+            }
+            sy += 36.0;
+        }
+    }
+
+    // Bottom action buttons (`Replay in Dry-run`, `Copy log`).
+    draw_settings_button(rt, dwrite, layout.replay_btn, "Replay in Dry-run", true, palette)?;
+    draw_settings_button(rt, dwrite, layout.copy_btn, "Copy log", false, palette)
 }
 
 pub fn mode_display_name(mode: Mode) -> &'static str {

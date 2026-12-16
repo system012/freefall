@@ -34,16 +34,39 @@ THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
 
-UNSUPPORTED = (
-    "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
-    f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
-)
+def unsupported_message(platform: str | None = None) -> str:
+    """User-facing message when the Python version lacks local-stt wheels."""
+    plat = sys.platform if platform is None else platform
+    ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    if plat == "win32":
+        return (
+            f"On-device speech needs Python 3.12 or 3.13; Freefall runs on {ver} here. "
+            'Install Python 3.13, recreate .venv, and run: pip install -e ".[local-stt]" '
+            "(or use cloud STT: --stt openai:gpt-4o-mini-transcribe)"
+        )
+    return (
+        f"On-device speech needs Python 3.12 or 3.13; Freefall runs on {ver} here. "
+        "Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    )
 
 
-NO_RUNTIME = (
-    "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
-    "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
-)
+def no_runtime_message(platform: str | None = None) -> str:
+    """User-facing message when the local-stt extra is not installed."""
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        return (
+            "On-device speech is not part of this brain (the local-stt extra). "
+            'For a source install with Python 3.12 or 3.13, run: pip install -e ".[local-stt]", '
+            "or use cloud STT: --stt openai:gpt-4o-mini-transcribe"
+        )
+    return (
+        "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
+        "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
+    )
+
+
+UNSUPPORTED = unsupported_message()
+NO_RUNTIME = no_runtime_message()
 
 
 class LocalSpeechError(RuntimeError):
@@ -212,9 +235,9 @@ def problem(spec: str) -> str | None:
     """Why this model cannot run now and what to do about it, or None."""
     fix = f"Download it in Settings > Voice, or run: freefall speech-model install {spec}"
     if not python_supported():
-        return UNSUPPORTED
+        return unsupported_message()
     if not runtime_available():
-        return NO_RUNTIME
+        return no_runtime_message()
     if not installed(spec):
         return f"The speech model {spec} is not downloaded. {fix}"
     return None

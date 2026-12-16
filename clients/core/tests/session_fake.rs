@@ -1145,3 +1145,131 @@ fn opener_overlay_and_observer_integrate_with_session() {
     assert!(obs.iter().any(|e| matches!(e, ClientEvent::Say(s) if s == "Done!")));
     assert!(obs.iter().any(|e| matches!(e, ClientEvent::Draw(DrawCommand::Clear))));
 }
+
+#[test]
+fn protocol_parity_events_capabilities_and_client_sends() {
+    use freefall_client_core::session::{ClientEvent, ClientObserver};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingObserver(Rc<RefCell<Vec<ClientEvent>>>);
+    impl ClientObserver for RecordingObserver {
+        fn on_event(&mut self, event: &ClientEvent) {
+            self.0.borrow_mut().push(event.clone());
+        }
+    }
+
+    // 1. FullScreen session with draw.visible, confirmations, and app_notes.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.enable_draw_visible = true;
+    cfg.confirmations = Some(false);
+    cfg.app_notes = Some(false);
+    let mut brain = Brain(brain_end);
+    brain.say(
+        "session.created",
+        json!({"session": "s_parity", "brain": "freefall/0.2"}),
+    );
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.set_observer(Box::new(RecordingObserver(events.clone())));
+    c.start(Duration::from_secs(1)).unwrap();
+
+    let create = brain.expect("session.create");
+    assert_eq!(create["capture"], json!("screen"));
+    assert_eq!(create["confirmations"], json!(false));
+    assert_eq!(create["app_notes"], json!(false));
+    assert!(
+        create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("draw.visible")),
+        "draw.visible advertised when enabled"
+    );
+
+    // 2. Client-to-brain methods: draw.event, answer.insert, memory.set, routines.set.
+    c.send_draw_event(&json!({"kind": "cleared", "by": "user"})).unwrap();
+    let draw_ev = brain.expect("draw.event");
+    assert_eq!(draw_ev, json!({"kind": "cleared", "by": "user"}));
+
+    c.send_answer_insert("The meeting is at 3 pm.").unwrap();
+    let insert_ev = brain.expect("answer.insert");
+    assert_eq!(insert_ev, json!({"text": "The meeting is at 3 pm."}));
+
+    c.send_memory_set(&["Prefers dark mode".into(), "Uses Edge".into()])
+        .unwrap();
+    let mem_ev = brain.expect("memory.set");
+    assert_eq!(mem_ev, json!({"text": "Prefers dark mode\nUses Edge"}));
+
+    c.send_routines_set(&json!([])).unwrap();
+    let routines_ev = brain.expect("routines.set");
+    assert_eq!(routines_ev, json!({"routines": []}));
+
+    // 3. Brain-to-client events: clock.report, live.state, live.transcript, live.activity, ink.draw.
+    brain.say("clock.report", json!({"cmd_id": "0001", "obs": 12.5, "inf": 300.0}));
+    c.pump(T).unwrap();
+    brain.say(
+        "live.state",
+        json!({"on": true, "provider": "openai-realtime", "fps": 1, "audio_rate": 24000}),
+    );
+    c.pump(T).unwrap();
+    brain.say(
+        "live.transcript",
+        json!({"role": "agent", "text": "Opening search", "final": true}),
+    );
+    c.pump(T).unwrap();
+    brain.say(
+        "live.activity",
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    c.pump(T).unwrap();
+    brain.say(
+        "ink.draw",
+        json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff"}),
+    );
+    c.pump(T).unwrap();
+
+    let obs = events.borrow();
+    assert!(
+        obs.iter()
+            .any(|e| matches!(e, ClientEvent::ClockReport(v) if v["cmd_id"] == json!("0001")))
+    );
+    assert!(obs.iter().any(|e| matches!(
+        e,
+        ClientEvent::LiveState { state, detail }
+            if state == "on" && detail.as_deref() == Some("openai-realtime")
+    )));
+    assert!(obs.iter().any(|e| matches!(
+        e,
+        ClientEvent::LiveTranscript { text, final_flag }
+            if text == "Opening search" && *final_flag
+    )));
+    assert!(obs.iter().any(|e| matches!(
+        e,
+        ClientEvent::LiveActivity { state, detail }
+            if state == "interrupted" && detail.as_deref() == Some("agent")
+    )));
+    assert!(
+        obs.iter()
+            .any(|e| matches!(e, ClientEvent::InkDraw(v) if v["shape"] == json!("rect")))
+    );
+
+    // 4. Private scope emits `"capture": "app"`.
+    let binding = TargetBinding { pid: 10, start_time: 1 };
+    let (client_end2, brain_end2) = mem_pair();
+    let (backends2, _h2) = fakes::backends(Some(binding));
+    let mut cfg2 = ClientConfig::new("freefall-windows/0.2");
+    cfg2.scope = CaptureScope::Private {
+        binding,
+        name: "FixtureApp".into(),
+        display: 1,
+    };
+    let mut brain2 = Brain(brain_end2);
+    brain2.say("session.created", json!({"session": "s_priv", "brain": "freefall/0.2"}));
+    let mut c2 = Client::new(cfg2, client_end2, backends2);
+    c2.start(Duration::from_secs(1)).unwrap();
+    let create2 = brain2.expect("session.create");
+    assert_eq!(create2["capture"], json!("app"));
+}

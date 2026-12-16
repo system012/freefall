@@ -612,6 +612,13 @@ impl UiBridge {
             ClientEvent::VoiceOut { .. } => {
                 // Routed to the Windows voice playback pipeline (`voice` / `win::audio`).
             }
+            ClientEvent::ClockReport(_) => {}
+            ClientEvent::LiveState { state, .. } => {
+                self.live_active = state == "on";
+            }
+            ClientEvent::LiveTranscript { .. } => {}
+            ClientEvent::LiveActivity { .. } => {}
+            ClientEvent::InkDraw(_) => {}
         }
     }
 }

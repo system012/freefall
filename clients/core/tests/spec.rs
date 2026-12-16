@@ -96,7 +96,10 @@ fn client_payloads_fit_the_spec() {
             target_app: Some("FixtureApp".into()),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             drive_consent: None,
+            capture: Some("app".into()),
+            confirmations: Some(true),
             platform: Some("windows".into()),
+            app_notes: Some(true),
         },
     );
     let platforms: Vec<&str> = s["$defs"]["SessionCreate"]["properties"]["platform"]["enum"]

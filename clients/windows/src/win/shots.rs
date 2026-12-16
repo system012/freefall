@@ -18,17 +18,17 @@ use crate::ui::buddy::{BuddyModel, BuddyState};
 use crate::ui::draw::DrawBoard;
 use crate::ui::flight::FlightSpeed;
 use crate::ui::layout::{
-    COMMAND_BAR_H, COMMAND_BAR_W, ONBOARDING_H, ONBOARDING_W, POPOVER_W, PopoverContentFlags, Rect, SETTINGS_H,
-    SETTINGS_W, layout_command_bar, layout_confirm_pill, layout_label_pill, layout_onboarding, layout_popover,
-    layout_settings,
+    COMMAND_BAR_H, COMMAND_BAR_W, HISTORY_H, HISTORY_W, ONBOARDING_H, ONBOARDING_W, POPOVER_W, PopoverContentFlags,
+    Rect, SETTINGS_H, SETTINGS_W, layout_command_bar, layout_confirm_pill, layout_history, layout_label_pill,
+    layout_onboarding, layout_popover, layout_settings,
 };
 use crate::ui::onboarding::OnboardingStep;
 use crate::ui::theme::{BASE_DPI, Color, Palette, Point2D, ThemeConfig, ThemeMode, Typography};
 use crate::win::d2d::{
-    CommandBarVisualState, D2dContext, OnboardingVisualState, PopoverVisualState, SettingsVisualState,
-    draw_command_bar, draw_confirm_pill, draw_draw_primitives, draw_drop_shape, draw_label_pill, draw_onboarding,
-    draw_popover, draw_settings, draw_speech_bubble, draw_text, encode_wic_bitmap_png, read_wic_bitmap_bgra,
-    to_d2d_color,
+    CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
+    SettingsVisualState, draw_command_bar, draw_confirm_pill, draw_draw_primitives, draw_drop_shape, draw_history,
+    draw_label_pill, draw_onboarding, draw_popover, draw_settings, draw_speech_bubble, draw_text,
+    encode_wic_bitmap_png, read_wic_bitmap_bgra, to_d2d_color,
 };
 
 /// Metadata & pixel statistics for one rendered PNG snapshot.
@@ -85,7 +85,7 @@ pub fn render_all_shots(out_dir: &Path) -> Result<Vec<ShotReport>, String> {
         ..Default::default()
     };
 
-    let mut reports = Vec::with_capacity(23);
+    let mut reports = Vec::with_capacity(25);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_dark.png", dark)?);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_light.png", light)?);
     reports.push(render_command_bar_shot(&ctx, out_dir, "command_bar_dark.png", dark)?);
@@ -102,6 +102,13 @@ pub fn render_all_shots(out_dir: &Path) -> Result<Vec<ShotReport>, String> {
     reports.push(render_draw_overlay_shot(&ctx, out_dir, "draw_overlay_dark.png", dark)?);
     reports.push(render_onboarding_shot(&ctx, out_dir, "onboarding_dark.png", dark)?);
     reports.push(render_settings_shot(&ctx, out_dir, "settings_dark.png", dark)?);
+    reports.push(render_settings_models_shot(
+        &ctx,
+        out_dir,
+        "settings_models_dark.png",
+        dark,
+    )?);
+    reports.push(render_history_shot(&ctx, out_dir, "history_dark.png", dark)?);
 
     // 12-frame Bezier flight arc + 12-dot trail + landing ripple animation.
     for idx in 0..12 {
@@ -560,7 +567,8 @@ fn render_settings_shot(
     let state = SettingsVisualState {
         active_section: 3,
         settings: AppSettings::default(),
-        openai_key_saved: true,
+        provider_key_saved: true,
+        ..Default::default()
     };
     finish_and_save(
         ctx,
@@ -570,6 +578,140 @@ fn render_settings_shot(
         SETTINGS_H as u32,
         palette.surface,
         |rt| draw_settings(rt, &ctx.dwrite, &layout, &state, &palette),
+    )
+}
+
+fn render_settings_models_shot(
+    ctx: &D2dContext,
+    out_dir: &Path,
+    name: &str,
+    theme: ThemeConfig,
+) -> Result<ShotReport, String> {
+    let palette = Palette::for_config(theme);
+    let layout = layout_settings();
+    let state = SettingsVisualState {
+        active_section: 2,
+        settings: AppSettings::default(),
+        provider_key_saved: true,
+        ..Default::default()
+    };
+    finish_and_save(
+        ctx,
+        out_dir,
+        name,
+        SETTINGS_W as u32,
+        SETTINGS_H as u32,
+        palette.surface,
+        |rt| draw_settings(rt, &ctx.dwrite, &layout, &state, &palette),
+    )
+}
+
+fn render_history_shot(ctx: &D2dContext, out_dir: &Path, name: &str, theme: ThemeConfig) -> Result<ShotReport, String> {
+    let palette = Palette::for_config(theme);
+    let now_epoch = 1_765_900_000;
+    let selected_clocks = ClockBreakdown {
+        see_ms: 140,
+        send_ms: 48,
+        think_ms: 820,
+        act_ms: 110,
+        app_ms: 190,
+        check_ms: 92,
+        waited_ms: 0,
+    };
+    let tasks = vec![
+        TaskRecord {
+            id: "h1".into(),
+            title: "Export Q4 report to PDF".into(),
+            mode: Mode::Guide,
+            status: TaskStatus::Done,
+            started_at_epoch_s: now_epoch - 300,
+            duration_s: 1.40,
+            steps: vec![
+                StepRecord {
+                    label: "Capture toolbar & inspect UIA tree".into(),
+                    status: StepStatus::Done,
+                    duration_ms: 410,
+                    clocks: ClockBreakdown {
+                        see_ms: 70,
+                        send_ms: 24,
+                        think_ms: 240,
+                        act_ms: 20,
+                        app_ms: 36,
+                        check_ms: 20,
+                        waited_ms: 0,
+                    },
+                },
+                StepRecord {
+                    label: "Highlight Export PDF button".into(),
+                    status: StepStatus::Done,
+                    duration_ms: 520,
+                    clocks: ClockBreakdown {
+                        see_ms: 40,
+                        send_ms: 14,
+                        think_ms: 310,
+                        act_ms: 50,
+                        app_ms: 74,
+                        check_ms: 32,
+                        waited_ms: 0,
+                    },
+                },
+                StepRecord {
+                    label: "Verify PDF save dialog".into(),
+                    status: StepStatus::Done,
+                    duration_ms: 470,
+                    clocks: ClockBreakdown {
+                        see_ms: 30,
+                        send_ms: 10,
+                        think_ms: 270,
+                        act_ms: 40,
+                        app_ms: 80,
+                        check_ms: 40,
+                        waited_ms: 0,
+                    },
+                },
+            ],
+            clocks: selected_clocks,
+            notes: None,
+        },
+        TaskRecord {
+            id: "h2".into(),
+            title: "Summarize release notes".into(),
+            mode: Mode::DryRun,
+            status: TaskStatus::Done,
+            started_at_epoch_s: now_epoch - 90_000,
+            duration_s: 2.85,
+            steps: Vec::new(),
+            clocks: selected_clocks,
+            notes: None,
+        },
+        TaskRecord {
+            id: "h3".into(),
+            title: "Check inbox for travel confirmation".into(),
+            mode: Mode::Background,
+            status: TaskStatus::Done,
+            started_at_epoch_s: now_epoch - 260_000,
+            duration_s: 4.10,
+            steps: Vec::new(),
+            clocks: selected_clocks,
+            notes: None,
+        },
+    ];
+    let state = HistoryVisualState {
+        search_query: String::new(),
+        search_focused: false,
+        now_epoch_s: now_epoch,
+        tasks,
+        selected_index: 0,
+    };
+    let layout = layout_history(selected_clocks.fractions());
+    finish_and_save(
+        ctx,
+        out_dir,
+        name,
+        HISTORY_W as u32,
+        HISTORY_H as u32,
+        palette.surface,
+        |rt| draw_history(rt, &ctx.dwrite, &layout, &state, &palette),
     )
 }
 

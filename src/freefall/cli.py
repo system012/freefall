@@ -289,6 +289,9 @@ APP_PROVIDERS = {
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
+    "ollama": "ollama",
+    "chatgpt-plan": "chatgpt",
+    "chatgpt": "chatgpt",
     "demo": "fake",
 }
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
@@ -307,6 +310,31 @@ def _run_quiet(argv: list[str]):
         return subprocess.run(argv, capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _windows_app_selection(settings_path: Path | None = None) -> tuple[str | None, bool | None]:
+    """(provider/model picked in Freefall on Windows, is its key saved).
+
+    Reads `%LOCALAPPDATA%\\Freefall\\settings.json` when present. Never reads
+    or prints secret values."""
+    if settings_path is None:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if not local_app_data:
+            return None, None
+        settings_path = Path(local_app_data) / "Freefall" / "settings.json"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    provider = data.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return None, None
+    name = provider.strip()
+    model = data.get("model")
+    label = f"{name} ({model.strip()})" if isinstance(model, str) and model.strip() else name
+    return label, None
 
 
 def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
@@ -342,21 +370,24 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
             "request to a brain started here fails."
         )
     if app_provider:
-        account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
+        provider_key = app_provider.split("(", 1)[0].strip().lower()
+        account = KEY_ENV_FOR.get(APP_PROVIDERS.get(provider_key, ""))
+        app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+        store_label = "Windows Credential Manager" if sys.platform == "win32" else "the Keychain"
         if account is None:
-            lines.append(f"Freefall.app uses {app_provider}, which needs no key.")
+            lines.append(f"{app_label} uses {app_provider}, which needs no key.")
         elif app_key_saved:
             lines.append(
-                f"Freefall.app uses {app_provider}. Its key {account} is saved in the Keychain and goes "
+                f"{app_label} uses {app_provider}. Its key {account} is saved in {store_label} and goes "
                 "only to the brain the app starts. A brain you start here reads this terminal instead."
             )
         elif app_key_saved is False:
             lines.append(
-                f"FAIL: Freefall.app uses {app_provider}, but no {account} is saved in the app yet, so every "
+                f"FAIL: {app_label} uses {app_provider}, but no {account} is saved in the app yet, so every "
                 "request in the app fails. Paste it in Freefall > Settings > Models."
             )
         else:
-            lines.append(f"Freefall.app uses {app_provider}; could not check the Keychain for {account}.")
+            lines.append(f"{app_label} uses {app_provider}; could not check {store_label} for {account}.")
     return lines
 
 
@@ -423,7 +454,8 @@ def doctor_fixes(
     usable = bool(key_vendors) or bool(local_up)
     if not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
+            "No model is reachable. Save a key in Freefall Settings (Windows Credential Manager), "
+            "set $env:OPENAI_API_KEY or $env:OPENROUTER_API_KEY in PowerShell, or start Ollama. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
         )
     elif not usable:
@@ -499,10 +531,14 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     try:
         status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
     except PointerError as exc:
+        start_hint = (
+            "dexter-server serve --host 127.0.0.1 --port 8770"
+            if sys.platform == "win32"
+            else "on a Mac: dexter-server serve --host 127.0.0.1 --port 8770 --device mlx"
+        )
         return f"NOT REACHABLE: {exc}", (
-            f"The pointer lane is on but no dexter-server answers at {url}. Start one (on a Mac: "
-            "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx), fix FREEFALL_DEXTER_URL, "
-            "or unset FREEFALL_POINTER."
+            f"The pointer lane is on but no dexter-server answers at {url}. Start one ({start_hint}), "
+            "fix FREEFALL_DEXTER_URL, or unset FREEFALL_POINTER."
         )
     line = f"{url} ok, {status}"
     if cleartext_remote(url):
@@ -645,7 +681,7 @@ def cmd_doctor(args) -> int:
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = _windows_app_selection() if sys.platform == "win32" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print(line)
     brain_up = _port_open("127.0.0.1", 8765)
@@ -669,7 +705,8 @@ def cmd_doctor(args) -> int:
     print(f"Voice (speech-to-text): {voice_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
-    print("Agent CLIs signed in on this Mac (their own status command only):")
+    host_noun = "PC" if sys.platform == "win32" else ("Mac" if sys.platform == "darwin" else "machine")
+    print(f"Agent CLIs signed in on this {host_noun} (their own status command only):")
     for line in agent_accounts_check():
         print(f"  {line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -1648,7 +1685,7 @@ def cmd_speech_model(args):
     if args.action == "status":
         if not local_speech.python_supported():
             print("unavailable", flush=True)
-            print(local_speech.UNSUPPORTED, file=sys.stderr)
+            print(local_speech.unsupported_message(), file=sys.stderr)
             return 0
         if not runtime:
             print("needs-runtime", flush=True)
@@ -1669,9 +1706,9 @@ def cmd_speech_model(args):
 
     try:
         if not local_speech.python_supported():
-            raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
+            raise local_speech.LocalSpeechError(local_speech.unsupported_message())
         if not runtime:
-            raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
+            raise local_speech.LocalSpeechError(local_speech.no_runtime_message())
         local_speech.install(args.model, progress)
     except local_speech.LocalSpeechError as exc:
         print(f"error {exc}", flush=True)

@@ -32,18 +32,41 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
     python.is_file().then_some(python)
 }
 
+/// Optional CLI arguments forwarded when launching the bundled brain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrainLaunchOptions {
+    pub provider: Option<String>,
+    pub stt: Option<String>,
+    pub stt_language: Option<String>,
+}
+
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
 pub fn command(python: &Path, addr: SocketAddr) -> Command {
+    command_with_options(python, addr, &BrainLaunchOptions::default())
+}
+
+/// [`command`] with optional `--provider`, `--stt`, and `--stt-language` flags
+/// appended when present and non-empty.
+pub fn command_with_options(python: &Path, addr: SocketAddr, opts: &BrainLaunchOptions) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
     cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
         .arg(addr.ip().to_string())
         .arg("--port")
-        .arg(addr.port().to_string())
-        // The brain exits when its stdin closes: when this client exits,
-        // even if it crashes, so no brain outlives the run.
-        .env("FREEFALL_EXIT_WITH_APP", "1")
+        .arg(addr.port().to_string());
+    if let Some(provider) = opts.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--provider").arg(provider);
+    }
+    if let Some(stt) = opts.stt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--stt").arg(stt);
+    }
+    if let Some(lang) = opts.stt_language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--stt-language").arg(lang);
+    }
+    // The brain exits when its stdin closes: when this client exits,
+    // even if it crashes, so no brain outlives the run.
+    cmd.env("FREEFALL_EXIT_WITH_APP", "1")
         // A brain given an owner token serves only the app holding it.
         .env_remove("FREEFALL_OWNER_TOKEN");
     cmd
@@ -58,7 +81,19 @@ pub fn command_with_creds(
     store: &dyn crate::cred::CredStore,
     env_present: &dyn Fn(&str) -> bool,
 ) -> Command {
-    let mut cmd = command(python, addr);
+    command_with_creds_and_options(python, addr, store, env_present, &BrainLaunchOptions::default())
+}
+
+/// [`command_with_options`] with stored provider API keys from `store` injected
+/// into the child environment when not already set.
+pub fn command_with_creds_and_options(
+    python: &Path,
+    addr: SocketAddr,
+    store: &dyn crate::cred::CredStore,
+    env_present: &dyn Fn(&str) -> bool,
+    opts: &BrainLaunchOptions,
+) -> Command {
+    let mut cmd = command_with_options(python, addr, opts);
     for (k, v) in crate::cred::collect_provider_keys(store, env_present) {
         cmd.env(k, v);
     }
@@ -202,6 +237,16 @@ fn describe(status: ExitStatus) -> String {
 /// else) already listens, or there is no bundled brain: the run then
 /// connects, or says it cannot reach the brain, as before.
 pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Option<StartedBrain>, String> {
+    ensure_with_options(url, exe, wait, &BrainLaunchOptions::default())
+}
+
+/// [`ensure`] with explicit [`BrainLaunchOptions`] forwarded as brain CLI flags.
+pub fn ensure_with_options(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    opts: &BrainLaunchOptions,
+) -> Result<Option<StartedBrain>, String> {
     let addr = freefall_client_core::transport::loopback_addr(url)?;
     if listening(addr) {
         return Ok(None);
@@ -211,7 +256,7 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Option<StartedBra
     };
     eprintln!("No brain is running at {addr}: starting the bundled brain. It stops when this run ends.");
     let store = crate::cred::default_store();
-    let cmd = command_with_creds(&python, addr, store.as_ref(), &|k| std::env::var_os(k).is_some());
+    let cmd = command_with_creds_and_options(&python, addr, store.as_ref(), &|k| std::env::var_os(k).is_some(), opts);
     StartedBrain::start(cmd, addr, wait).map(Some)
 }
 
@@ -266,6 +311,67 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
         assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)));
+    }
+
+    #[test]
+    fn command_with_options_forwards_non_empty_cli_flags_and_creds() {
+        use crate::cred::{CredStore, MemoryCredStore};
+
+        let store = MemoryCredStore::new();
+        store.set("ANTHROPIC_API_KEY", "sk-ant-test").unwrap();
+        let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
+        let opts = BrainLaunchOptions {
+            provider: Some("anthropic:claude-sonnet-4-5".into()),
+            stt: Some("parakeet:v3".into()),
+            stt_language: Some("  en  ".into()),
+        };
+        let cmd = command_with_creds_and_options(Path::new("python.exe"), addr, &store, &|_| false, &opts);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            [
+                "-I",
+                "-B",
+                "-m",
+                "freefall.cli",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8799",
+                "--provider",
+                "anthropic:claude-sonnet-4-5",
+                "--stt",
+                "parakeet:v3",
+                "--stt-language",
+                "en",
+            ]
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&("ANTHROPIC_API_KEY".as_ref(), Some("sk-ant-test".as_ref()))));
+
+        // Blank / whitespace-only options must be omitted.
+        let blank = BrainLaunchOptions {
+            provider: Some("   ".into()),
+            stt: Some("".into()),
+            stt_language: None,
+        };
+        let cmd_blank = command_with_options(Path::new("python.exe"), addr, &blank);
+        let blank_args: Vec<_> = cmd_blank.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            blank_args,
+            [
+                "-I",
+                "-B",
+                "-m",
+                "freefall.cli",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8799"
+            ]
+        );
     }
 
     #[test]
