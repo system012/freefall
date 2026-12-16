@@ -175,7 +175,7 @@ fn compute_luma_stats(bgra: &[u8]) -> (f64, f64) {
 
 fn render_buddy_states(ctx: &D2dContext, out_dir: &Path, name: &str, theme: ThemeConfig) -> Result<ShotReport, String> {
     let palette = Palette::for_config(theme);
-    let (w, h) = (960u32, 420u32);
+    let (w, h) = (1100u32, 440u32);
     let bg = palette.surface;
 
     finish_and_save(ctx, out_dir, name, w, h, bg, |rt| {
@@ -183,7 +183,7 @@ fn render_buddy_states(ctx: &D2dContext, out_dir: &Path, name: &str, theme: Them
             rt,
             &ctx.dwrite,
             "Freefall Companion — 8 States (Direct2D 1.1)",
-            Rect::new(24.0, 14.0, 600.0, 26.0),
+            Rect::new(18.0, 14.0, 600.0, 26.0),
             Typography::TITLE,
             palette.ink,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -192,8 +192,8 @@ fn render_buddy_states(ctx: &D2dContext, out_dir: &Path, name: &str, theme: Them
         )?;
 
         let cols = 4usize;
-        let cell_w = 224.0f32;
-        let cell_h = 172.0f32;
+        let cell_w = 260.0f32;
+        let cell_h = 180.0f32;
         let states: [(BuddyState, &str); 8] = [
             (BuddyState::Idle, "Idle"),
             (BuddyState::Listening, "Listening"),
@@ -208,7 +208,7 @@ fn render_buddy_states(ctx: &D2dContext, out_dir: &Path, name: &str, theme: Them
         for (idx, (st, caption)) in states.iter().enumerate() {
             let col = idx % cols;
             let row = idx / cols;
-            let cx = 24.0 + col as f32 * (cell_w + 8.0);
+            let cx = 18.0 + col as f32 * (cell_w + 8.0);
             let cy = 50.0 + row as f32 * (cell_h + 10.0);
             let card = Rect::new(cx, cy, cell_w, cell_h);
 
@@ -222,7 +222,7 @@ fn render_buddy_states(ctx: &D2dContext, out_dir: &Path, name: &str, theme: Them
                 rt.FillRoundedRectangle(&rr, &card_brush);
             }
 
-            let center = Point2D::new(f64::from(card.x + card.w * 0.5), f64::from(card.y + 62.0));
+            let center = Point2D::new(f64::from(card.x + card.w * 0.5), f64::from(card.y + 56.0));
             let mut model = BuddyModel::new(center, 0.0);
             let sample_t = match st {
                 BuddyState::Idle => {
@@ -522,7 +522,7 @@ fn render_draw_overlay_shot(
     }
 
     finish_and_save(ctx, out_dir, name, w, h, bg, |rt| {
-        draw_draw_primitives(rt, &ctx.factory, &ctx.dwrite, board.items(), Some("b1"), 0.5, &palette)
+        draw_draw_primitives(rt, &ctx.factory, &ctx.dwrite, board.items(), Some("c1"), 0.5, &palette)
     })
 }
 

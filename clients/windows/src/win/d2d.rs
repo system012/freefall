@@ -17,13 +17,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Factory1,
-    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1CreateFactory, ID2D1Factory1, ID2D1HwndRenderTarget,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -51,6 +51,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use crate::ui::app_state::{AppSettings, StepRecord, StepStatus, TaskRecord};
 use crate::ui::buddy::{BuddyFrame, BuddyState, ConfirmFrame, DROP_HOTSPOT, SpeechBubbleFrame, SpeechBubbleKind};
 use crate::ui::draw::DrawItem;
+use crate::ui::flight::FlightSpeed;
 use crate::ui::layout::{
     CommandBarLayout, ConfirmPillLayout, LabelPillLayout, OnboardingLayout, PopoverLayout, Rect, SettingsLayout,
 };
@@ -405,6 +406,11 @@ fn round_stroke_style(factory: &ID2D1Factory1, dashed: bool) -> Result<ID2D1Stro
         dashCap: D2D1_CAP_STYLE_ROUND,
         lineJoin: D2D1_LINE_JOIN_ROUND,
         miterLimit: 4.0,
+        dashStyle: if dashed {
+            D2D1_DASH_STYLE_CUSTOM
+        } else {
+            D2D1_DASH_STYLE_SOLID
+        },
         ..Default::default()
     };
     let dashes = [4.0f32, 4.0f32];
@@ -898,6 +904,13 @@ pub fn draw_drop_shape(
 
 // ------------------------------------------------------------------ LabelPill, ConfirmPill, SpeechBubble
 
+/// Extra vertical breathing room (DIPs) between Drop bottom and LabelPill / ConfirmPill top.
+const DROP_PILL_EXTRA_GAP: f32 = 8.0;
+
+fn shift_rect_y(r: Rect, dy: f32) -> Rect {
+    Rect::new(r.x, r.y + dy, r.w, r.h)
+}
+
 /// Renders the `26 DIP` frosted `LabelPill` beneath the Drop.
 pub fn draw_label_pill(
     rt: &ID2D1RenderTarget,
@@ -909,16 +922,21 @@ pub fn draw_label_pill(
     let Some(text) = frame.label_text.as_deref() else {
         return Ok(());
     };
-    let radius = layout.pill.h * 0.5;
+    let pill = shift_rect_y(layout.pill, DROP_PILL_EXTRA_GAP);
+    let dot = shift_rect_y(layout.dot, DROP_PILL_EXTRA_GAP);
+    let label = shift_rect_y(layout.label, DROP_PILL_EXTRA_GAP);
+    let stop_btn = shift_rect_y(layout.stop_btn, DROP_PILL_EXTRA_GAP);
+
+    let radius = pill.h * 0.5;
     // Two-layer subtle drop shadow.
     fill_rounded(
         rt,
-        Rect::new(layout.pill.x, layout.pill.y + 4.0, layout.pill.w, layout.pill.h),
+        Rect::new(pill.x, pill.y + 4.0, pill.w, pill.h),
         radius,
         Color::BLACK.with_alpha(0.14),
     )?;
-    fill_rounded(rt, layout.pill, radius, palette.material_tint)?;
-    stroke_rounded(rt, layout.pill, radius, palette.hairline, 0.8)?;
+    fill_rounded(rt, pill, radius, palette.material_tint)?;
+    stroke_rounded(rt, pill, radius, palette.hairline, 0.8)?;
 
     let dot_color = match frame.state {
         BuddyState::Paused | BuddyState::Waiting => palette.hold,
@@ -928,19 +946,13 @@ pub fn draw_label_pill(
         _ => palette.canopy,
     }
     .with_alpha(frame.pill_dot_alpha);
-    fill_circle(
-        rt,
-        layout.dot.x + layout.dot.w * 0.5,
-        layout.dot.y + layout.dot.h * 0.5,
-        layout.dot.w * 0.5,
-        dot_color,
-    )?;
+    fill_circle(rt, dot.x + dot.w * 0.5, dot.y + dot.h * 0.5, dot.w * 0.5, dot_color)?;
 
     draw_text(
         rt,
         dwrite,
         text,
-        layout.label,
+        label,
         Typography::LABEL,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -951,14 +963,14 @@ pub fn draw_label_pill(
     // 18x18 Stop button: ink@10% circle + 7x7 rounded-1.5 square.
     fill_circle(
         rt,
-        layout.stop_btn.x + layout.stop_btn.w * 0.5,
-        layout.stop_btn.y + layout.stop_btn.h * 0.5,
-        layout.stop_btn.w * 0.5,
+        stop_btn.x + stop_btn.w * 0.5,
+        stop_btn.y + stop_btn.h * 0.5,
+        stop_btn.w * 0.5,
         palette.ink.with_alpha(0.10),
     )?;
     let sq = Rect::new(
-        layout.stop_btn.x + (layout.stop_btn.w - 7.0) * 0.5,
-        layout.stop_btn.y + (layout.stop_btn.h - 7.0) * 0.5,
+        stop_btn.x + (stop_btn.w - 7.0) * 0.5,
+        stop_btn.y + (stop_btn.h - 7.0) * 0.5,
         7.0,
         7.0,
     );
@@ -976,20 +988,27 @@ pub fn draw_confirm_pill(
     confirm: &ConfirmFrame,
     palette: &Palette,
 ) -> Result<(), String> {
-    let radius = layout.pill.h * 0.5;
+    let pill = shift_rect_y(layout.pill, DROP_PILL_EXTRA_GAP);
+    let countdown_ring = shift_rect_y(layout.countdown_ring, DROP_PILL_EXTRA_GAP);
+    let summary = shift_rect_y(layout.summary, DROP_PILL_EXTRA_GAP);
+    let divider = shift_rect_y(layout.divider, DROP_PILL_EXTRA_GAP);
+    let cancel_btn = shift_rect_y(layout.cancel_btn, DROP_PILL_EXTRA_GAP);
+    let now_btn = shift_rect_y(layout.now_btn, DROP_PILL_EXTRA_GAP);
+
+    let radius = pill.h * 0.5;
     fill_rounded(
         rt,
-        Rect::new(layout.pill.x, layout.pill.y + 5.0, layout.pill.w, layout.pill.h),
+        Rect::new(pill.x, pill.y + 5.0, pill.w, pill.h),
         radius,
         Color::BLACK.with_alpha(0.18),
     )?;
-    fill_rounded(rt, layout.pill, radius, palette.material_tint)?;
-    stroke_rounded(rt, layout.pill, radius, palette.hairline_strong, 1.0)?;
+    fill_rounded(rt, pill, radius, palette.material_tint)?;
+    stroke_rounded(rt, pill, radius, palette.hairline_strong, 1.0)?;
 
     // Countdown ring background + active hold arc from -90 deg.
-    let cx = layout.countdown_ring.x + layout.countdown_ring.w * 0.5;
-    let cy = layout.countdown_ring.y + layout.countdown_ring.h * 0.5;
-    let r = (layout.countdown_ring.w * 0.5) - 1.5;
+    let cx = countdown_ring.x + countdown_ring.w * 0.5;
+    let cy = countdown_ring.y + countdown_ring.h * 0.5;
+    let r = (countdown_ring.w * 0.5) - 1.5;
     stroke_circle(rt, cx, cy, r, palette.hairline_strong, 2.2)?;
     draw_arc_stroke(rt, factory, cx, cy, r, confirm.fraction, palette.hold, 2.2)?;
 
@@ -998,7 +1017,7 @@ pub fn draw_confirm_pill(
         rt,
         dwrite,
         &secs_str,
-        layout.countdown_ring,
+        countdown_ring,
         Typography::MONO_STRONG,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1010,7 +1029,7 @@ pub fn draw_confirm_pill(
         rt,
         dwrite,
         &confirm.summary,
-        layout.summary,
+        summary,
         Typography::LABEL,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1018,20 +1037,15 @@ pub fn draw_confirm_pill(
         false,
     )?;
 
-    fill_rounded(rt, layout.divider, 0.5, palette.hairline_strong)?;
+    fill_rounded(rt, divider, 0.5, palette.hairline_strong)?;
 
     // Cancel pill button (ink@7%).
-    fill_rounded(
-        rt,
-        layout.cancel_btn,
-        layout.cancel_btn.h * 0.5,
-        palette.ink.with_alpha(0.08),
-    )?;
+    fill_rounded(rt, cancel_btn, cancel_btn.h * 0.5, palette.ink.with_alpha(0.08))?;
     draw_text(
         rt,
         dwrite,
         "Cancel",
-        layout.cancel_btn,
+        cancel_btn,
         Typography::LABEL,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1045,7 +1059,7 @@ pub fn draw_confirm_pill(
         rt,
         dwrite,
         "Now",
-        layout.now_btn,
+        now_btn,
         Typography::LABEL,
         now_color,
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1202,6 +1216,65 @@ impl Default for CommandBarVisualState {
     }
 }
 
+/// Draws the 4-bar animated voice waveform centered at `(cx, cy)`.
+fn draw_mic_waveform(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    audio_level: f32,
+    time_secs: f32,
+    color: Color,
+) -> Result<(), String> {
+    let lv = audio_level.clamp(0.15, 1.0);
+    for i in 0..4 {
+        let phase = time_secs * 6.0 + (i as f32) * 1.1;
+        let bar_h = (5.0 + 10.0 * lv * (0.5 + 0.5 * phase.sin())).clamp(4.0, 16.0);
+        let bx = cx - 7.5 + (i as f32) * 4.5;
+        let by = cy - bar_h * 0.5;
+        fill_rounded(rt, Rect::new(bx, by, 2.5, bar_h), 1.25, color)?;
+    }
+    Ok(())
+}
+
+/// Draws the full microphone icon (capsule + U-arc cradle + stem + base) centered at `(cx, cy)`.
+fn draw_mic_icon(rt: &ID2D1RenderTarget, cx: f32, cy: f32, color: Color) -> Result<(), String> {
+    // Mic capsule.
+    fill_rounded(rt, Rect::new(cx - 2.6, cy - 7.0, 5.2, 8.6), 2.6, color)?;
+
+    // U-arc cradle around the lower half of the capsule.
+    // SAFETY: rt is a valid Direct2D render target; factory and geometry stay scoped.
+    unsafe {
+        if let Ok(factory) = rt.GetFactory()
+            && let Ok(geom) = factory.CreatePathGeometry()
+            && let Ok(sink) = geom.Open()
+        {
+            let arc_r = 5.0f32;
+            let arc_y = cy - 1.2;
+            sink.BeginFigure(pt!(cx - arc_r, arc_y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt!(cx + arc_r, arc_y),
+                size: D2D_SIZE_F {
+                    width: arc_r,
+                    height: arc_r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                let brush = solid_brush(rt, color)?;
+                rt.DrawGeometry(&geom, &brush, 1.5, None);
+            }
+        }
+    }
+
+    // Stem and base.
+    fill_rounded(rt, Rect::new(cx - 0.75, cy + 3.6, 1.5, 3.2), 0.75, color)?;
+    fill_rounded(rt, Rect::new(cx - 3.2, cy + 6.4, 6.4, 1.5), 0.75, color)?;
+    Ok(())
+}
+
 /// Renders the Skydive-style top-center `420 x 46` DIP floating command capsule.
 pub fn draw_command_bar(
     rt: &ID2D1RenderTarget,
@@ -1232,20 +1305,48 @@ pub fn draw_command_bar(
     fill_circle(rt, mic_cx, mic_cy, layout.mic_btn.w * 0.5, mic_bg)?;
 
     if state.listening {
-        let lv = state.audio_level.clamp(0.15, 1.0);
-        for i in 0..4 {
-            let phase = state.time_secs * 6.0 + (i as f32) * 1.1;
-            let bar_h = (5.0 + 10.0 * lv * (0.5 + 0.5 * phase.sin())).clamp(4.0, 16.0);
-            let bx = mic_cx - 7.5 + (i as f32) * 4.5;
-            let by = mic_cy - bar_h * 0.5;
-            fill_rounded(rt, Rect::new(bx, by, 2.5, bar_h), 1.25, Color::WHITE)?;
-        }
+        draw_mic_waveform(rt, mic_cx, mic_cy, state.audio_level, state.time_secs, Color::WHITE)?;
     } else {
-        // Minimal mic capsule icon.
-        fill_rounded(rt, Rect::new(mic_cx - 3.0, mic_cy - 6.5, 6.0, 9.0), 3.0, palette.ink)?;
-        fill_rounded(rt, Rect::new(mic_cx - 0.8, mic_cy + 3.5, 1.6, 3.5), 0.8, palette.ink)?;
-        fill_rounded(rt, Rect::new(mic_cx - 3.5, mic_cy + 6.5, 7.0, 1.4), 0.7, palette.ink)?;
+        draw_mic_icon(rt, mic_cx, mic_cy, palette.ink)?;
     }
+
+    // Subtle `Ctrl+Space` keycap hint pill on the idle Command Bar (right of placeholder, before Guide pill).
+    let show_idle_keycap = !state.active && !state.listening && state.input_text.is_empty();
+    let input_rect = if show_idle_keycap {
+        let keycap_w = 68.0;
+        let keycap_h = 20.0;
+        let keycap = Rect::new(
+            layout.mode_badge.x - 6.0 - keycap_w,
+            (bounds.h - keycap_h) * 0.5,
+            keycap_w,
+            keycap_h,
+        );
+        fill_rounded(rt, keycap, 5.0, palette.surface_sunken)?;
+        stroke_rounded(rt, keycap, 5.0, palette.hairline, 0.8)?;
+        let keycap_style = TextStyle {
+            size_dip: 10.0,
+            ..Typography::MONO
+        };
+        draw_text(
+            rt,
+            dwrite,
+            "Ctrl+Space",
+            keycap,
+            keycap_style,
+            palette.ink3,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        Rect::new(
+            layout.input.x,
+            layout.input.y,
+            (keycap.x - 6.0 - layout.input.x).max(40.0),
+            layout.input.h,
+        )
+    } else {
+        layout.input
+    };
 
     // Input text or placeholder.
     let (display_text, text_color) = if state.input_text.is_empty() {
@@ -1264,7 +1365,7 @@ pub fn draw_command_bar(
         rt,
         dwrite,
         display_text,
-        layout.input,
+        input_rect,
         Typography::BODY,
         text_color,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1450,19 +1551,14 @@ pub fn draw_popover(
     // 3. Ask field (`40 DIP`, `8 DIP` radius, `surface_sunken`, `canopy@60%` focus ring).
     fill_rounded(rt, layout.ask_field, RADIUS_INPUT, palette.surface_sunken)?;
     stroke_rounded(rt, layout.ask_field, RADIUS_INPUT, palette.canopy.with_alpha(0.55), 1.3)?;
-    fill_circle(
-        rt,
-        layout.ask_mic_btn.x + 14.0,
-        layout.ask_mic_btn.y + 14.0,
-        14.0,
-        palette.canopy,
-    )?;
-    fill_rounded(
-        rt,
-        Rect::new(layout.ask_mic_btn.x + 11.0, layout.ask_mic_btn.y + 7.5, 6.0, 9.0),
-        3.0,
-        Color::WHITE,
-    )?;
+    let ask_mic_cx = layout.ask_mic_btn.x + layout.ask_mic_btn.w * 0.5;
+    let ask_mic_cy = layout.ask_mic_btn.y + layout.ask_mic_btn.h * 0.5;
+    fill_circle(rt, ask_mic_cx, ask_mic_cy, layout.ask_mic_btn.w * 0.5, palette.canopy)?;
+    if matches!(state.status_label.as_str(), "Listening" | "Working") {
+        draw_mic_waveform(rt, ask_mic_cx, ask_mic_cy, 0.78, 0.42, Color::WHITE)?;
+    } else {
+        draw_mic_icon(rt, ask_mic_cx, ask_mic_cy, Color::WHITE)?;
+    }
     let keycap = Rect::new(layout.ask_field.right() - 78.0, layout.ask_field.y + 9.0, 70.0, 22.0);
     fill_rounded(rt, keycap, 5.0, palette.surface)?;
     stroke_rounded(rt, keycap, 5.0, palette.hairline_strong, 0.8)?;
@@ -1618,16 +1714,71 @@ pub fn draw_popover(
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+
+        // Top-right Dismiss (`×`) button.
+        let dismiss_btn = Rect::new(card.right() - 24.0, card.y + 5.0, 18.0, 18.0);
+        fill_circle(
+            rt,
+            dismiss_btn.x + dismiss_btn.w * 0.5,
+            dismiss_btn.y + dismiss_btn.h * 0.5,
+            dismiss_btn.w * 0.5,
+            palette.ink.with_alpha(0.07),
+        )?;
+        draw_text(
+            rt,
+            dwrite,
+            "×",
+            dismiss_btn,
+            Typography::LABEL,
+            palette.ink2,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+
         draw_text(
             rt,
             dwrite,
             ans,
-            Rect::new(card.x + 10.0, card.y + 24.0, card.w - 20.0, card.h - 32.0),
+            Rect::new(card.x + 10.0, card.y + 24.0, card.w - 20.0, (card.h - 56.0).max(16.0)),
             Typography::CALLOUT,
             palette.ink,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             true,
+        )?;
+
+        // Bottom-left `Copy` + `Insert` rounded pill buttons.
+        let btn_h = 20.0;
+        let btn_y = card.bottom() - 28.0;
+        let copy_btn = Rect::new(card.x + 10.0, btn_y, 50.0, btn_h);
+        fill_rounded(rt, copy_btn, btn_h * 0.5, palette.surface)?;
+        stroke_rounded(rt, copy_btn, btn_h * 0.5, palette.hairline_strong, 0.8)?;
+        draw_text(
+            rt,
+            dwrite,
+            "Copy",
+            copy_btn,
+            Typography::CAPTION,
+            palette.ink,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+
+        let insert_btn = Rect::new(copy_btn.right() + 6.0, btn_y, 54.0, btn_h);
+        fill_rounded(rt, insert_btn, btn_h * 0.5, palette.canopy_soft)?;
+        stroke_rounded(rt, insert_btn, btn_h * 0.5, palette.canopy.with_alpha(0.35), 0.8)?;
+        draw_text(
+            rt,
+            dwrite,
+            "Insert",
+            insert_btn,
+            Typography::CAPTION,
+            palette.accent_text,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
         )?;
     }
 
@@ -1955,6 +2106,28 @@ pub fn draw_draw_primitives(
                 } else {
                     RADIUS_NOTE_CARD
                 };
+
+                // Dashed 4-4 connector + 6 DIP endpoint dot linking a Freefall Guide card to its target highlight.
+                if item.shape == DrawShape::Card
+                    && let Some((from_pt, to_pt)) = find_card_connector(card, items, t)
+                {
+                    let dash_style = round_stroke_style(factory, true)?;
+                    let conn_brush = solid_brush(rt, col.with_alpha(0.78 * opacity))?;
+                    // SAFETY: valid render target, brush, and stroke style.
+                    unsafe {
+                        rt.DrawLine(
+                            pt!(from_pt.0, from_pt.1),
+                            pt!(to_pt.0, to_pt.1),
+                            &conn_brush,
+                            1.6,
+                            &dash_style,
+                        );
+                    }
+                    // 6 DIP endpoint dot on the target boundary.
+                    fill_circle(rt, to_pt.0, to_pt.1, 3.0, col)?;
+                    stroke_circle(rt, to_pt.0, to_pt.1, 3.0, Color::WHITE.with_alpha(0.85 * opacity), 1.0)?;
+                }
+
                 fill_rounded(
                     rt,
                     Rect::new(card.x, card.y + 5.0, card.w, card.h),
@@ -1967,7 +2140,13 @@ pub fn draw_draw_primitives(
                     radius,
                     palette.material_tint.with_alpha(palette.material_tint.a * opacity),
                 )?;
-                stroke_rounded(rt, card, radius, palette.hairline_strong.with_alpha(opacity), 1.0)?;
+                stroke_rounded(
+                    rt,
+                    card,
+                    radius,
+                    palette.hairline.with_alpha(palette.hairline.a * opacity),
+                    1.0,
+                )?;
                 // 3 DIP left accent bar on NoteCard / AnswerCard.
                 fill_rounded(rt, Rect::new(card.x + 2.0, card.y + 8.0, 3.0, card.h - 16.0), 1.5, col)?;
                 let title = if item.shape == DrawShape::Answer {
@@ -2005,21 +2184,12 @@ pub fn draw_draw_primitives(
         // Hover 18x18 close `X` button in upper-left corner.
         if hovered_id == Some(item.id.as_str()) {
             let cr = item.close_rect;
-            fill_circle(
-                rt,
-                cr.x + cr.w * 0.5,
-                cr.y + cr.h * 0.5,
-                cr.w * 0.5,
-                palette.surface.with_alpha(0.95),
-            )?;
-            stroke_circle(
-                rt,
-                cr.x + cr.w * 0.5,
-                cr.y + cr.h * 0.5,
-                cr.w * 0.5,
-                palette.hairline_strong,
-                1.0,
-            )?;
+            let cx = cr.x + cr.w * 0.5;
+            let cy = cr.y + cr.h * 0.5;
+            let r = cr.w * 0.5;
+            fill_circle(rt, cx, cy + 1.5, r, Color::BLACK.with_alpha(0.28))?;
+            fill_circle(rt, cx, cy, r, palette.surface.with_alpha(0.95))?;
+            stroke_circle(rt, cx, cy, r, palette.hairline_strong, 1.0)?;
             draw_text(
                 rt,
                 dwrite,
@@ -2034,6 +2204,64 @@ pub fn draw_draw_primitives(
         }
     }
     Ok(())
+}
+
+/// Finds the nearest highlight target (`Circle`, `Ellipse`, `Box`, or `Highlight`) to a
+/// `Freefall Guide` card and returns `(card_edge_point, target_edge_point)` for a dashed connector.
+fn find_card_connector(card: Rect, items: &[DrawItem], t: f64) -> Option<((f32, f32), (f32, f32))> {
+    struct Candidate {
+        dist: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+    }
+
+    let card_cx = card.x + card.w * 0.5;
+    let mut best: Option<Candidate> = None;
+
+    for target in items {
+        if !matches!(
+            target.shape,
+            DrawShape::Circle | DrawShape::Ellipse | DrawShape::Box | DrawShape::Highlight
+        ) || target.opacity_at(t) <= 0.01
+        {
+            continue;
+        }
+        let tb = target.bounds;
+        let tcx = tb.x + tb.w * 0.5;
+        let tcy = tb.y + tb.h * 0.5;
+
+        // Anchor on the card edge facing the target.
+        let card_y = tcy.clamp(card.y + 18.0, card.bottom() - 18.0);
+        let card_x = if tcx < card_cx { card.x } else { card.right() };
+
+        // Anchor on the target perimeter facing the card anchor.
+        let (tx, ty) = match target.shape {
+            DrawShape::Circle | DrawShape::Ellipse => {
+                let dx = card_x - tcx;
+                let dy = card_y - tcy;
+                let angle = dy.atan2(dx);
+                let rx = tb.w * 0.5;
+                let ry = tb.h * 0.5;
+                (tcx + rx * angle.cos(), tcy + ry * angle.sin())
+            }
+            _ => {
+                let bx = if card_x >= tcx { tb.right() } else { tb.x };
+                let by = card_y.clamp(tb.y + 8.0, tb.bottom() - 8.0);
+                (bx, by)
+            }
+        };
+
+        let dist = (card_x - tx).hypot(card_y - ty);
+        if dist <= 260.0 && best.as_ref().is_none_or(|b| dist < b.dist) {
+            best = Some(Candidate {
+                dist,
+                from: (card_x, card_y),
+                to: (tx, ty),
+            });
+        }
+    }
+
+    best.map(|b| (b.from, b.to))
 }
 
 unsafe fn draw_arrowhead(
@@ -2463,8 +2691,8 @@ pub fn draw_settings(
         false,
     )?;
 
-    // Card 1: Drive mode consent & confirmation safety.
-    let card1 = Rect::new(p.x, p.y + 38.0, p.w, 134.0);
+    // Card 1: Drive mode consent, Mouse & Action Speed, and confirmation safety.
+    let card1 = Rect::new(p.x, p.y + 34.0, p.w, 170.0);
     fill_rounded(rt, card1, 10.0, palette.surface_sunken)?;
     stroke_rounded(rt, card1, 10.0, palette.hairline, 0.8)?;
     draw_text(
@@ -2482,7 +2710,7 @@ pub fn draw_settings(
         rt,
         dwrite,
         "Allow Drive mode (hardware mouse & keyboard)",
-        Rect::new(card1.x + 14.0, card1.y + 36.0, card1.w - 76.0, 22.0),
+        Rect::new(card1.x + 14.0, card1.y + 34.0, card1.w - 76.0, 22.0),
         Typography::HEADLINE,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2491,10 +2719,60 @@ pub fn draw_settings(
     )?;
     draw_toggle_switch(
         rt,
-        Rect::new(card1.right() - 54.0, card1.y + 36.0, 40.0, 22.0),
+        Rect::new(card1.right() - 54.0, card1.y + 34.0, 40.0, 22.0),
         state.settings.drive_consent,
         palette,
     )?;
+
+    // Mouse & Action Speed 3-way segmented pill (`Deliberate` | `Balanced` | `Fast`).
+    let speed_y = card1.y + 66.0;
+    let seg_track_w = 228.0;
+    let seg_track_h = 26.0;
+    let seg_track = Rect::new(card1.right() - 14.0 - seg_track_w, speed_y, seg_track_w, seg_track_h);
+    draw_text(
+        rt,
+        dwrite,
+        "Mouse & Action Speed",
+        Rect::new(
+            card1.x + 14.0,
+            speed_y,
+            (seg_track.x - card1.x - 24.0).max(80.0),
+            seg_track_h,
+        ),
+        Typography::CALLOUT,
+        palette.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    fill_rounded(rt, seg_track, seg_track_h * 0.5, palette.surface)?;
+    stroke_rounded(rt, seg_track, seg_track_h * 0.5, palette.hairline, 0.8)?;
+    let speeds = [
+        (FlightSpeed::Slow, "Deliberate"),
+        (FlightSpeed::Normal, "Balanced"),
+        (FlightSpeed::Fast, "Fast"),
+    ];
+    let seg_w = seg_track.w / 3.0;
+    for (i, (spd, label)) in speeds.iter().enumerate() {
+        let seg = Rect::new(seg_track.x + i as f32 * seg_w, seg_track.y, seg_w, seg_track.h);
+        let is_active = state.settings.speed == *spd;
+        if is_active {
+            let pill = seg.inset(2.0, 2.0);
+            fill_rounded(rt, pill, pill.h * 0.5, palette.canopy)?;
+        }
+        draw_text(
+            rt,
+            dwrite,
+            label,
+            seg,
+            Typography::CAPTION,
+            if is_active { Color::WHITE } else { palette.ink2 },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+    }
+
     draw_text(
         rt,
         dwrite,
@@ -2502,7 +2780,7 @@ pub fn draw_settings(
             "Confirm countdown: {} s · Esc twice always stops immediately",
             state.settings.confirm_countdown_s
         ),
-        Rect::new(card1.x + 14.0, card1.y + 68.0, card1.w - 28.0, 20.0),
+        Rect::new(card1.x + 14.0, card1.y + 102.0, card1.w - 28.0, 20.0),
         Typography::CALLOUT,
         palette.ink2,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2513,7 +2791,7 @@ pub fn draw_settings(
         rt,
         dwrite,
         "Open Freefall at Windows sign-in (HKCU\\...\\Run)",
-        Rect::new(card1.x + 14.0, card1.y + 98.0, card1.w - 76.0, 22.0),
+        Rect::new(card1.x + 14.0, card1.y + 132.0, card1.w - 76.0, 22.0),
         Typography::CALLOUT,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2522,13 +2800,13 @@ pub fn draw_settings(
     )?;
     draw_toggle_switch(
         rt,
-        Rect::new(card1.right() - 54.0, card1.y + 98.0, 40.0, 22.0),
+        Rect::new(card1.right() - 54.0, card1.y + 132.0, 40.0, 22.0),
         state.settings.open_at_login,
         palette,
     )?;
 
     // Card 2: OpenAI Decision & Voice models + Windows Credential Manager status.
-    let card2 = Rect::new(p.x, card1.bottom() + 16.0, p.w, 168.0);
+    let card2 = Rect::new(p.x, card1.bottom() + 14.0, p.w, 156.0);
     fill_rounded(rt, card2, 10.0, palette.surface_sunken)?;
     stroke_rounded(rt, card2, 10.0, palette.hairline, 0.8)?;
     draw_text(
@@ -2549,7 +2827,7 @@ pub fn draw_settings(
         ("Brain endpoint", state.settings.brain_url.as_str()),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        let ry = card2.y + 36.0 + i as f32 * 26.0;
+        let ry = card2.y + 34.0 + i as f32 * 25.0;
         draw_text(
             rt,
             dwrite,
@@ -2575,14 +2853,14 @@ pub fn draw_settings(
     }
 
     // Credential Manager status bar.
-    let card3 = Rect::new(p.x, card2.bottom() + 16.0, p.w, 72.0);
+    let card3 = Rect::new(p.x, card2.bottom() + 14.0, p.w, 68.0);
     fill_rounded(rt, card3, 10.0, palette.surface_sunken)?;
     stroke_rounded(rt, card3, 10.0, palette.hairline, 0.8)?;
     draw_text(
         rt,
         dwrite,
         "Windows Credential Manager",
-        Rect::new(card3.x + 14.0, card3.y + 12.0, 240.0, 20.0),
+        Rect::new(card3.x + 14.0, card3.y + 10.0, 240.0, 20.0),
         Typography::HEADLINE,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2597,7 +2875,7 @@ pub fn draw_settings(
         } else {
             "No API key stored — add one to enable cloud models"
         },
-        Rect::new(card3.x + 14.0, card3.y + 36.0, card3.w - 28.0, 20.0),
+        Rect::new(card3.x + 14.0, card3.y + 34.0, card3.w - 28.0, 20.0),
         Typography::CAPTION,
         if state.openai_key_saved {
             palette.landed_text

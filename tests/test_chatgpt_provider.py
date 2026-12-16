@@ -239,6 +239,8 @@ def test_codex_others_can_replace_is_refused(tmp_path, what):
             target.parent.chmod(0o777)
         exe = tmp_path / ("c/codex.cmd" if sys.platform == "win32" else "c/codex")
         exe.parent.mkdir()
+        if sys.platform == "win32" and _win32.windows_acl_available():
+            _win32.restrict_path_to_owner(exe.parent)
         try:
             exe.symlink_to(target)
         except OSError as exc:
@@ -258,6 +260,8 @@ def test_codex_others_can_replace_is_refused(tmp_path, what):
     good = make_exe(tmp_path / "d/codex")
     link = tmp_path / ("e/codex.cmd" if sys.platform == "win32" else "e/codex")
     link.parent.mkdir()
+    if sys.platform == "win32" and _win32.windows_acl_available():
+        _win32.restrict_path_to_owner(link.parent)
     try:
         link.symlink_to(good)
     except OSError as exc:
