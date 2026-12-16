@@ -66,7 +66,11 @@ $Entry = $Entry[0]
 if ($Entry.DisplayVersion -ne $Version) { throw "Apps and features: version $($Entry.DisplayVersion), expected $Version" }
 if ($Entry.Publisher -ne "Freefall") { throw "Apps and features: publisher '$($Entry.Publisher)'" }
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
-if (-not ($Entry.PSObject.Properties["DisplayIcon"] -and $Entry.DisplayIcon)) { throw "Apps and features: missing DisplayIcon" }
+$HasDisplayIcon = ($Entry.PSObject.Properties["DisplayIcon"] -and $Entry.DisplayIcon)
+$HasProductIcon = @(Get-ChildItem "HKLM:\SOFTWARE\Classes\Installer\Products" -ErrorAction SilentlyContinue |
+  ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
+  Where-Object { $_.ProductName -ceq "Freefall" -and $_.ProductIcon }).Count -gt 0
+if (-not ($HasDisplayIcon -or $HasProductIcon)) { throw "Apps and features: missing DisplayIcon / ProductIcon" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
 foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "bin\freefall-app.exe", "brain\python\python.exe", "LICENSE.txt")) {

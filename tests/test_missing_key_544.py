@@ -7,6 +7,7 @@ the terminal's model and for the model picked in Freefall.app.
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -104,10 +105,11 @@ def test_doctor_fails_when_the_app_model_has_no_saved_key(monkeypatch):
     assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", True)) == []
     fixes = doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Anthropic", False))
     assert len(fixes) == 1
-    assert "Freefall.app uses Anthropic, which needs ANTHROPIC_API_KEY, but none is saved" in fixes[0]
+    app_label = "Freefall" if sys.platform == "win32" else "Freefall.app"
+    assert f"{app_label} uses Anthropic, which needs ANTHROPIC_API_KEY, but none is saved" in fixes[0]
     assert "pick Local" in fixes[0]
     line = selected_key_report(cfg, "Anthropic", False)[1]
-    assert line.startswith("FAIL: Freefall.app uses Anthropic")
+    assert line.startswith(f"FAIL: {app_label} uses Anthropic")
     # Keyless app models are never a fix.
     assert doctor_fixes(ALL_OK, {"openrouter"}, set(), cfg, app=("Local", None)) == []
 
