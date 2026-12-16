@@ -322,3 +322,14 @@ jobs:
           $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+          New-Item -ItemType Directory -Force -Path dist-msi | Out-Null
+          Copy-Item -LiteralPath $msi[0].FullName -Destination (Join-Path dist-msi $msi[0].Name)
+          $hash = (Get-FileHash -LiteralPath $msi[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($msi[0].Name)" | Set-Content -Path dist-msi/SHA256SUMS -Encoding ascii
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-windows-x64
+          path: dist-msi
+          if-no-files-found: error
+          retention-days: 14
