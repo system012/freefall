@@ -139,7 +139,7 @@ jobs:
       - name: Windows UI Direct2D snapshots (offscreen WIC render)
         if: runner.os == 'Windows'
         env:
-          FREEFALL_UI_SHOTS_DIR: clients/windows/out-shots
+          FREEFALL_UI_SHOTS_DIR: ${{ github.workspace }}/clients/windows/out-shots
         run: rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test ui_snapshots -- --nocapture
       - name: Upload Windows UI snapshots
         if: runner.os == 'Windows'

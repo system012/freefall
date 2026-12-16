@@ -204,7 +204,7 @@ foreach ($Pattern in @("setuptools", "setuptools-*.dist-info", "_distutils_hack"
     $Pruned += $Item.Name
   }
 }
-$Win32Keep = @("win32api.pyd", "win32job.pyd", "_win32sysloader.pyd")
+$Win32Keep = @("win32api.pyd", "win32job.pyd", "win32security.pyd", "_win32sysloader.pyd")
 $Win32Dir = Join-Path $SitePackages "win32"
 if (-not (Test-Path -LiteralPath (Join-Path $Win32Dir "win32api.pyd"))) { throw "pywin32's win32\win32api.pyd is missing: its layout changed" }
 foreach ($Item in @(Get-ChildItem -LiteralPath $Win32Dir -File | Where-Object $PeFilter | Where-Object { $Win32Keep -notcontains $_.Name }) +
@@ -225,8 +225,8 @@ Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Re
 if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
 & $Python -I -B -c "import freefall, freefall.audio.tts, sys; print('brain', freefall.__name__, sys.version)"
 if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
-# What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
-& $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
+# What mcp and _win32 need of the pruned pywin32 (Job Objects + Windows DACLs).
+& $Python -I -B -c "import pywintypes, win32api, win32con, win32job, win32security, ntsecuritycon, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
 # The launchers: freefall.cmd (Terminal Preview CLI fallback) starts the brain
 # through freefall-brain.cmd and asks for dry-run tasks; bin\freefall-brain.cmd

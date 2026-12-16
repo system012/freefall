@@ -60,6 +60,9 @@ def codex(tmp_path, monkeypatch):
         runner.write_text(runner_body, encoding="utf-8")
         exe = bin_dir / "codex.cmd"
         exe.write_text(f'@echo off\r\n"{sys.executable}" "{runner}" %*\r\n', encoding="utf-8")
+        if _win32.windows_acl_available():
+            _win32.restrict_path_to_owner(bin_dir)
+            _win32.restrict_path_to_owner(exe)
     else:
         exe = bin_dir / "codex"
         exe.write_text(f"#!{sys.executable}\n{runner_body}", encoding="utf-8")
@@ -101,6 +104,9 @@ def make_exe(path: Path, mode=0o755) -> Path:
             path = path.with_suffix(".cmd")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("@echo off\r\n", encoding="utf-8")
+        if _win32.windows_acl_available():
+            _win32.restrict_path_to_owner(path.parent)
+            _win32.restrict_path_to_owner(path)
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\n", encoding="utf-8")

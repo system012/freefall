@@ -44,9 +44,12 @@ def test_a_start_menu_entry_runs_the_launcher():
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
-    assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+    links = {link.get("Name"): link for link in comp.findall(f"{W}Shortcut")}
+    assert set(links) == {"Freefall", "Freefall (Terminal Preview)"}
+    assert links["Freefall"].get("Target") == "[INSTALLFOLDER]bin\\freefall-app.exe"
+    assert links["Freefall"].get("WorkingDirectory") == "INSTALLFOLDER"
+    assert links["Freefall (Terminal Preview)"].get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    assert links["Freefall (Terminal Preview)"].get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -150,9 +153,12 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 
 def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+    # The only Rust programs the build copies in are the CLI client and the native GUI app.
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
+    assert copied == [
+        "clients\\target\\release\\freefall-windows.exe",
+        "clients\\target\\release\\freefall-app.exe",
+    ]
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
@@ -161,7 +167,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
     """Public #1105: in a new CMD window, `freefall-brain.cmd` was "not
     recognized". The installer puts only bin\\ on PATH, and the brain launcher
     sits one folder up. bin\\freefall-brain.cmd runs it, and the install check
-    finds both commands on the new PATH and starts the brain by name."""
+    finds all commands on the new PATH and starts the brain by name."""
     envs = [e for e in wxs().iter(f"{W}Environment") if e.get("Name") == "PATH"]
     assert [e.get("Value") for e in envs] == ["[INSTALLFOLDER]bin"], "PATH gets bin\\ and nothing else"
     # The machine PATH, taken away on uninstall (public #1131).
@@ -179,7 +185,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         '"bin\\freefall-brain.cmd"',
         '[Environment]::GetEnvironmentVariable("Path", "Machine")',
         "& where.exe $Name",
-        '@("freefall-brain.cmd", "freefall-windows.exe")',
+        '@("freefall-brain.cmd", "freefall-windows.exe", "freefall-app.exe")',
         'cmd.exe /d /c "freefall-brain.cmd --help"',
         "$env:Path = $OldPath",
         # Public #1131: bin\ is on the machine PATH and gone after uninstall;
@@ -221,13 +227,14 @@ def test_ci_and_release_install_check_and_remove_the_msi():
     for needle in (
         'DisplayName -ceq "Freefall"',
         "Start Menu\\Programs\\Freefall.lnk",
+        'Join-Path $BinDir "freefall-app.exe"',
         'Join-Path $InstallDir "freefall.cmd"',
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",
         "still lists Freefall after uninstall",
         "is still there after uninstall",
-        "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
+        "import freefall.cli, freefall.audio.tts, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
     ):
         assert needle in CHECK, needle
 
@@ -235,9 +242,12 @@ def test_ci_and_release_install_check_and_remove_the_msi():
 def test_only_what_the_brain_runs_is_shipped():
     for name in ('"setuptools"', '"_distutils_hack"', '"distutils-precedence.pth"', '"pythonwin"', '"win32comext"'):
         assert name in SCRIPT, name
-    assert '$Win32Keep = @("win32api.pyd", "win32job.pyd", "_win32sysloader.pyd")' in SCRIPT
-    # The build proves the pruned pywin32 still loads what mcp imports.
-    assert "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities" in SCRIPT
+    assert '$Win32Keep = @("win32api.pyd", "win32job.pyd", "win32security.pyd", "_win32sysloader.pyd")' in SCRIPT
+    # The build proves the pruned pywin32 still loads what mcp and _win32 import.
+    assert (
+        "import pywintypes, win32api, win32con, win32job, win32security, ntsecuritycon, mcp.os.win32.utilities"
+        in SCRIPT
+    )
     prune = SCRIPT.index("$Win32Keep")
     assert prune < SCRIPT.index("import pywintypes, win32api") and prune < SCRIPT.index("-m compileall")
 

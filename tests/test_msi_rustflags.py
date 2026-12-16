@@ -21,6 +21,8 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(b"fixture")
+    app = tmp_path / "clients/target/release/freefall-app.exe"
+    app.write_bytes(b"app-fixture")
     env = dict(os.environ, CARGO_OUTCOME=outcome)
     if original is None:
         env.pop("RUSTFLAGS", None)
@@ -35,7 +37,10 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
         if ($env:CARGO_OUTCOME -eq 'throw') { throw 'cannot start cargo' }
         $global:LASTEXITCODE = if ($env:CARGO_OUTCOME -eq 'failure') { 1 } else { 0 }
         $exe = Join-Path (Get-Location) 'clients\target\release\freefall-windows.exe'
+        $app = Join-Path (Get-Location) 'clients\target\release\freefall-app.exe'
         @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
+            ConvertTo-Json -Compress
+        @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-app' }; executable = $app } |
             ConvertTo-Json -Compress
     }
     function Invoke-WebRequest { throw 'stopped before download' }
