@@ -51,7 +51,9 @@ class TaskStore:
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
-            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            from .._win32 import ensure_private_dir
+
+            ensure_private_dir(Path(path).parent, parents=True)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
         self.session = session

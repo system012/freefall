@@ -480,8 +480,9 @@ def download(
     if isinstance(found, dict):
         raise UpdateError(found["message"])
     a = found.asset
-    out_dir = Path(to_dir)
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    from ._win32 import ensure_private_dir
+
+    out_dir = ensure_private_dir(Path(to_dir), parents=True)
     final = out_dir / a.name
     fd, part = tempfile.mkstemp(prefix=".download-", suffix=".part", dir=out_dir)
     ok = False

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -20,6 +21,7 @@ from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
+from ..audio.tts import DEFAULT_TTS_SPEC, DEFAULT_TTS_VOICE, MissingTTSKey, make_tts
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
@@ -339,11 +341,74 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
+        self._tts_tasks: list[asyncio.Task] = []
+        self._tts_lock = asyncio.Lock()
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+
+    @property
+    def tts_enabled(self) -> bool:
+        """True when the client opted into brain-streamed TTS spoken replies."""
+        if "voice.out" not in self.capabilities:
+            return False
+        return "tts" in self.capabilities or bool(os.environ.get("FREEFALL_TTS", "").strip())
+
+    def cancel_tts(self) -> list[asyncio.Task]:
+        """Cancel any queued or streaming TTS replies (barge-in, Esc, stop)."""
+        cancelled: list[asyncio.Task] = []
+        for task in list(self._tts_tasks):
+            if not task.done():
+                task.cancel()
+                cancelled.append(task)
+        self._tts_tasks.clear()
+        return cancelled
+
+    async def speak_text(
+        self,
+        text: str,
+        *,
+        spec: str | None = None,
+        voice: str | None = None,
+        speed: float | None = None,
+    ) -> bool:
+        """Synthesize `text` via TTS and stream kind-3 PCM16 24 kHz `voice_out` frames.
+
+        Returns True if audio streamed, False on empty text, missing key, or
+        provider error (errors are logged scrubbed and never break the session,
+        so clients fall back to local/OS speech cleanly).
+        """
+        clean = (text or "").strip()
+        if not clean or self.ws is None:
+            return False
+        tts_spec = (spec or os.environ.get("FREEFALL_TTS") or DEFAULT_TTS_SPEC).strip()
+        tts_voice = (voice or os.environ.get("FREEFALL_TTS_VOICE") or DEFAULT_TTS_VOICE).strip()
+        if speed is None:
+            raw_speed = os.environ.get("FREEFALL_TTS_SPEED", "").strip()
+            try:
+                tts_speed = float(raw_speed) if raw_speed else 1.0
+            except ValueError:
+                tts_speed = 1.0
+        else:
+            tts_speed = speed
+        try:
+            tts = make_tts(tts_spec, self.cfg, voice=tts_voice, speed=tts_speed)
+            async with self._tts_lock:
+                sent = False
+                async for chunk in tts.stream(clean):
+                    await self.emit_media(3, chunk)
+                    sent = True
+                return sent
+        except asyncio.CancelledError:
+            raise
+        except MissingTTSKey as exc:
+            log(f"tts skipped: {exc}")
+            return False
+        except Exception as exc:
+            log(f"tts failed: {redact(f'{type(exc).__name__}: {exc}')[:200]}")
+            return False
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -359,6 +424,16 @@ class Session:
                     allow_nan=False,
                 )
             )
+            if (
+                kind == "say"
+                and self.tts_enabled
+                and self.live is None
+                and isinstance(data.get("text"), str)
+                and data["text"].strip()
+            ):
+                task = asyncio.create_task(self.speak_text(data["text"]))
+                self._tts_tasks.append(task)
+                task.add_done_callback(lambda t: self._tts_tasks.remove(t) if t in self._tts_tasks else None)
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
@@ -1277,6 +1352,8 @@ class Session:
         backend = None
         try:
             backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+            if hasattr(backend, "speak"):
+                backend.speak = bool(speak)
             grounder = None
             if cfg.grounder:
                 try:
@@ -1439,7 +1516,7 @@ class Session:
     async def stop(self, notify=True):
         self.stopping = True
         try:
-            cancelled = []
+            cancelled = self.cancel_tts()
             tools = []
             self.drop_audio()
             self.audio_overflow = False

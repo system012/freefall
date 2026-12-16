@@ -49,6 +49,22 @@ pub fn command(python: &Path, addr: SocketAddr) -> Command {
     cmd
 }
 
+/// [`command`] with stored provider API keys from `store` injected into the
+/// child environment when not already set. Secret values are never logged or
+/// written to disk.
+pub fn command_with_creds(
+    python: &Path,
+    addr: SocketAddr,
+    store: &dyn crate::cred::CredStore,
+    env_present: &dyn Fn(&str) -> bool,
+) -> Command {
+    let mut cmd = command(python, addr);
+    for (k, v) in crate::cred::collect_provider_keys(store, env_present) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
 /// Whether something accepts connections at `addr`.
 pub fn listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -194,7 +210,9 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Option<StartedBra
         return Ok(None);
     };
     eprintln!("No brain is running at {addr}: starting the bundled brain. It stops when this run ends.");
-    StartedBrain::start(command(&python, addr), addr, wait).map(Some)
+    let store = crate::cred::default_store();
+    let cmd = command_with_creds(&python, addr, store.as_ref(), &|k| std::env::var_os(k).is_some());
+    StartedBrain::start(cmd, addr, wait).map(Some)
 }
 
 /// The hint added to "cannot reach the brain" when this client did not
@@ -248,6 +266,23 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
         assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)));
+    }
+
+    #[test]
+    fn injects_stored_provider_keys_without_overriding_existing_env() {
+        use crate::cred::{CredStore, MemoryCredStore};
+
+        let store = MemoryCredStore::new();
+        store.set("OPENAI_API_KEY", "sk-from-cred").unwrap();
+        store.set("GEMINI_API_KEY", "gm-from-cred").unwrap();
+        let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
+        let cmd = command_with_creds(Path::new("python.exe"), addr, &store, &|k| k == "OPENAI_API_KEY");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&("GEMINI_API_KEY".as_ref(), Some("gm-from-cred".as_ref()))));
+        assert!(
+            !envs.iter().any(|(k, _)| *k == std::ffi::OsStr::new("OPENAI_API_KEY")),
+            "existing env var must not be overwritten"
+        );
     }
 
     #[test]

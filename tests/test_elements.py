@@ -6,7 +6,6 @@ TCP on Windows, see ws_test_server) and the test plays the client.
 
 import asyncio
 import json
-import sys
 from contextlib import asynccontextmanager
 
 import pytest
@@ -384,7 +383,6 @@ def test_session_table_json_roundtrip():
     assert isinstance(t, ElementTable) and t.get(1)["value"] == "Je" and "enabled" not in t.get(1)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the test server listens on a unix socket")
 def test_acknowledged_actions_keep_frame_decision_post_and_ack_marks():
     async def run():
         async with client() as (ws, s):

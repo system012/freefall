@@ -12,11 +12,12 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, OverlayBackend, SystemOpen};
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::safety::ConfirmHandler;
+use crate::session::{Client, ClientConfig, ClientObserver, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +30,9 @@ pub struct Args {
     pub seconds: u64,
 }
 
-pub fn parse_args(args: &[String]) -> Result<Args, String> {
+/// Parse CLI flags, returning `(Args, allow_drive)`.
+/// `--mode drive` without `--allow-drive` is refused.
+pub fn parse_args_ext(args: &[String]) -> Result<(Args, bool), String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -38,6 +41,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
     };
+    let mut allow_drive = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -45,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--brain" => a.brain = value()?,
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
+            "--allow-drive" => allow_drive = true,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
@@ -52,25 +57,20 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && !allow_drive {
+        return Err("drive mode needs explicit consent: pass --allow-drive (or use the GUI consent prompt)".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
-    Ok(a)
+    Ok((a, allow_drive))
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_ext(args).map(|(a, _)| a)
+}
+
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -94,8 +94,8 @@ pub fn exit_code(result: Result<(), String>) -> i32 {
 
 pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match parse_args(&args) {
-        Ok(a) => a,
+    let (a, allow_drive) = match parse_args_ext(&args) {
+        Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("{e}");
             return 2;
@@ -112,9 +112,18 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
             }
         }
     };
-    exit_code(run_with_output(client_name, &a, backends, RunHooks::fake(), |line| {
-        println!("{line}")
-    }))
+    let extras = RunExtras {
+        allow_drive,
+        ..Default::default()
+    };
+    exit_code(run_with_extras(
+        client_name,
+        &a,
+        backends,
+        RunHooks::fake(),
+        extras,
+        |line| println!("{line}"),
+    ))
 }
 
 /// What an OS binary adds to [`run`]: the real Private-mode target and the
@@ -138,6 +147,18 @@ impl RunHooks {
     }
 }
 
+/// Optional platform/UI extensions wired into [`Client`] without changing
+/// [`Backends`] or [`RunHooks`] for platforms that do not need them.
+#[derive(Default)]
+pub struct RunExtras {
+    /// Explicit user consent for Drive mode (required for `cfg.drive_consent`).
+    pub allow_drive: bool,
+    pub opener: Option<Box<dyn SystemOpen>>,
+    pub overlay: Option<Box<dyn OverlayBackend>>,
+    pub confirm_handler: Option<ConfirmHandler>,
+    pub observer: Option<Box<dyn ClientObserver>>,
+}
+
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
@@ -159,6 +180,19 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_extras(client_name, a, backends, hooks, RunExtras::default(), output)
+}
+
+/// [`run_with_output`] with optional opener, overlay, confirmation handler, and
+/// live observer.
+pub fn run_with_extras(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    extras: RunExtras,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -167,6 +201,7 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && extras.allow_drive;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -188,6 +223,18 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(opener) = extras.opener {
+        c.set_opener(opener);
+    }
+    if let Some(overlay) = extras.overlay {
+        c.set_overlay(overlay);
+    }
+    if let Some(confirm) = extras.confirm_handler {
+        c.set_confirm_handler(confirm);
+    }
+    if let Some(observer) = extras.observer {
+        c.set_observer(observer);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     let sent = c.capture_once()?;
@@ -384,6 +431,10 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let (drive, allow_drive) = parse_args_ext(&s(&["--mode", "drive", "--allow-drive"])).unwrap();
+        assert_eq!((drive.mode, allow_drive), (Mode::Drive, true));
+        let (only_flag, allow_only) = parse_args_ext(&s(&["--allow-drive"])).unwrap();
+        assert_eq!((only_flag.mode, allow_only), (Mode::DryRun, true));
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(

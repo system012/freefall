@@ -184,8 +184,10 @@ class AppNotes:
         Windows. Writes go through a unique temp file and an atomic replace,
         so a reader never sees half a file."""
         # Private like the rest of the data folder (tasks, control endpoint).
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        from ._win32 import ensure_private_dir, open_private_file
+
+        ensure_private_dir(self.path.parent, parents=True)
+        fd = open_private_file(self.path.with_name(self.path.name + ".lock"), os.O_CREAT | os.O_RDWR)
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)

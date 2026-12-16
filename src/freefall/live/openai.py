@@ -22,6 +22,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ..config import ws_proxy
 from ..providers.base import ProviderError
+from ..redact import redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage
 
@@ -81,7 +82,13 @@ class OpenAIRealtimeBackend:
         self._last_audio = 0
 
     def url(self) -> str:
-        return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
+        if self.base_url.startswith("https://"):
+            ws_base = "wss://" + self.base_url[len("https://") :]
+        elif self.base_url.startswith("http://"):
+            ws_base = "ws://" + self.base_url[len("http://") :]
+        else:
+            ws_base = self.base_url
+        return ws_base + "/realtime?" + urlencode({"model": self.model})
 
     def session_update(self, system: str, tools: Sequence[ToolSpec]) -> dict:
         audio_in: dict[str, Any] = {
@@ -110,9 +117,10 @@ class OpenAIRealtimeBackend:
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         url = self.url()
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
         self._cm = connect(
             url,
-            ssl=ssl.create_default_context(cafile=certifi.where()),
+            ssl=ssl_ctx,
             additional_headers={"Authorization": f"Bearer {self._key}"},
             max_size=16 << 20,
             proxy=ws_proxy(url),
@@ -226,7 +234,8 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("turn_complete")
             elif kind == "error":
                 err = ev.get("error") or {}
-                yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
+                raw = str(err.get("code") or err.get("message") or "error")
+                yield LiveEvent("error", text=redact_provider_text(raw)[:200])
 
     async def close(self) -> None:
         cm, self._cm, self._ws = self._cm, None, None

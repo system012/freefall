@@ -83,6 +83,49 @@ pub trait Input {
     }
 }
 
+/// Open an app, known folder, `https://`/`http://` URL, or `mailto:` link.
+pub trait SystemOpen {
+    /// Open `target`. When `private_app` is `Some`, Private mode rules apply
+    /// (only the bound target app may be opened; other apps, folders, URLs and
+    /// `mailto:` are refused). Returns the `observed.via` value (e.g. `"open"`).
+    fn open(&mut self, target: &str, private_app: Option<&str>) -> Result<&'static str, String>;
+}
+
+/// Default opener for clients that do not implement native launching yet.
+#[derive(Debug, Default)]
+pub struct UnsupportedOpener;
+
+impl SystemOpen for UnsupportedOpener {
+    fn open(&mut self, _target: &str, _private_app: Option<&str>) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+}
+
+/// Click-through overlay for Guide / Draw commands and companion annotations.
+pub trait OverlayBackend {
+    /// Whether this backend actively renders drawings. When true, the client
+    /// advertises the `"draw"` capability in `session.create`.
+    fn supports_draw(&self) -> bool {
+        false
+    }
+    /// Render a draw/guide command. `mapping` maps frame pixels to global
+    /// points when a frame mapping is available.
+    fn draw(&mut self, cmd: &crate::lines::DrawCommand, mapping: Option<crate::plan::Mapping>) -> Result<(), String> {
+        let _ = (cmd, mapping);
+        Ok(())
+    }
+    /// Clear all drawings on the overlay.
+    fn clear(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Default no-op overlay for headless clients or platforms without an overlay.
+#[derive(Debug, Default)]
+pub struct NoopOverlay;
+
+impl OverlayBackend for NoopOverlay {}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,

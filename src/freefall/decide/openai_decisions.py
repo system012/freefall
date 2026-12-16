@@ -5,7 +5,8 @@ from time import perf_counter
 
 import httpx
 
-from ..providers._http import client
+from ..providers._http import _safe_error_text, client
+from ..providers.base import ProviderError
 from ..providers.openai_responses import image_part
 from .structured import answers, levels, validate
 
@@ -40,7 +41,9 @@ class OpenAIDecisions:
             "input": [{"role": "user", "content": parts}],
             "questions": [question(q) for q in questions],
         }
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         # Pooled per base URL: risk, step_done and replan questions reuse one
         # warm TLS connection instead of a fresh handshake per call.
         response = await client(self.base_url).post(
@@ -49,8 +52,17 @@ class OpenAIDecisions:
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
-        response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        if response.status_code >= 400:
+            host = httpx.URL(self.base_url).host
+            reason = _safe_error_text(response.content, limit=200)
+            raise ProviderError(f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""))
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ValueError("Decisions API returned invalid JSON") from exc
+        if not isinstance(payload, dict) or "answers" not in payload:
+            raise ValueError("Decisions API reply missing 'answers'")
+        return answers(questions, payload["answers"], self.name, start)
 
 
 def create(model, config):

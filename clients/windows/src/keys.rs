@@ -64,6 +64,7 @@ const NAMED: &[(&str, u16)] = &[
     ("option", 0xA4),
     ("alt", 0xA4),
     ("rightoption", 0xA5),
+    ("altgr", 0xA5),
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
@@ -84,6 +85,7 @@ const EXTENDED: &[&str] = &[
     "rightcmd",
     "rightcontrol",
     "rightoption",
+    "altgr",
     "mute",
     "volumedown",
     "volumeup",
@@ -487,10 +489,22 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
         .collect()
 }
 
-/// A VkKeyScanExW result for `c` (low byte the virtual key, high byte the
-/// shift state; -1 when the layout has no key for it) to a virtual key.
-/// Keys that need Shift, Ctrl or Alt on this layout are refused: the plan
-/// presses exactly the keys it names.
+/// How a layout-dependent character is sent to Windows in drive mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutKey {
+    /// Direct unshifted virtual key on the target's keyboard layout.
+    Vk(u16),
+    /// Character requires Shift, AltGr (`ctrl+alt`, shift state `0x06`),
+    /// Shift+AltGr (`0x07`), or is absent from the layout: send via
+    /// `KEYEVENTF_UNICODE` so it never injects conflicting Ctrl+Alt modifiers
+    /// or falsely trips [`modifier_guard`].
+    Unicode(char),
+}
+
+/// A `VkKeyScanExW` result for `c` (low byte the virtual key, high byte the
+/// shift state; `-1` when the layout has no key for it) to an unshifted virtual
+/// key, or an error if modifiers are required. Use [`resolve_layout_key`] when
+/// Unicode fallback is allowed (standalone key presses).
 pub fn layout_vk(c: char, scan: i16) -> Result<u16, String> {
     if scan == -1 {
         return Err(format!("key {c:?} is not on the target's keyboard layout"));
@@ -504,20 +518,45 @@ pub fn layout_vk(c: char, scan: i16) -> Result<u16, String> {
     Ok(vk as u16)
 }
 
-/// Planned events to SendInput records. Keys that need the target's layout
-/// are refused here; the real backend resolves them first.
+/// Resolve a `VkKeyScanExW` result for `c` on the target's keyboard layout.
+/// Unshifted keys map to [`LayoutKey::Vk`]; AltGr (`shift & 0x06 == 0x06`),
+/// Shift (`0x01`), Shift+AltGr (`0x07`), and characters absent from the layout
+/// map to [`LayoutKey::Unicode`].
+pub fn resolve_layout_key(c: char, scan: Option<i16>) -> LayoutKey {
+    match scan {
+        Some(s) if s != -1 => {
+            let [vk, shift] = (s as u16).to_le_bytes();
+            if shift & 0x07 == 0 {
+                LayoutKey::Vk(vk as u16)
+            } else {
+                LayoutKey::Unicode(c)
+            }
+        }
+        _ => LayoutKey::Unicode(c),
+    }
+}
+
+fn is_shortcut_modifier(vk: u16) -> bool {
+    matches!(vk, 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C)
+}
+
+/// Planned events to SendInput records. Layout-dependent characters fall back
+/// to `KEYEVENTF_UNICODE` when no layout is supplied.
 pub fn records(events: &[PlannedEvent], screen: VirtualScreen) -> Result<Vec<Record>, String> {
     records_with(events, screen, &|_| None)
 }
 
-/// [`records`] with a keyboard layout: `layout` answers VkKeyScanExW for a
-/// punctuation key on the target's layout (None: no layout, refuse).
+/// [`records`] with a keyboard layout: `layout` answers `VkKeyScanExW` for a
+/// punctuation or non-ASCII key on the target's layout. Standalone characters
+/// that require AltGr (`ctrl+alt`), Shift, or are absent from the layout are
+/// emitted via `KEYEVENTF_UNICODE` without injecting Ctrl/Alt modifiers.
 pub fn records_with(
     events: &[PlannedEvent],
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
 ) -> Result<Vec<Record>, String> {
     let mut out = Vec::new();
+    let mut shortcut_mods: Vec<u16> = Vec::new();
     for e in events {
         match e {
             PlannedEvent::MouseMove { x, y } => out.push(Record::Mouse {
@@ -560,18 +599,59 @@ pub fn records_with(
                 }
             }
             PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
-                let vk = match virtual_key(key)? {
-                    Vk::Code(vk) => vk,
-                    Vk::NeedsLayout(c) => match layout(c) {
-                        Some(scan) => layout_vk(c, scan)?,
-                        None => return Err(format!("key {c:?} needs the target's keyboard layout")),
+                let is_up = matches!(e, PlannedEvent::KeyUp { .. });
+                match virtual_key(key)? {
+                    Vk::Code(vk) => {
+                        if is_shortcut_modifier(vk) {
+                            if is_up {
+                                shortcut_mods.retain(|&m| m != vk);
+                            } else if !shortcut_mods.contains(&vk) {
+                                shortcut_mods.push(vk);
+                            }
+                        }
+                        let mut flags = if is_extended(key) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                        if is_up {
+                            flags |= KEYEVENTF_KEYUP;
+                        }
+                        out.push(Record::Key { vk, scan: 0, flags });
+                    }
+                    Vk::NeedsLayout(c) => match resolve_layout_key(c, layout(c)) {
+                        LayoutKey::Vk(vk) => {
+                            let mut flags = if is_extended(key) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                            if is_up {
+                                flags |= KEYEVENTF_KEYUP;
+                            }
+                            out.push(Record::Key { vk, scan: 0, flags });
+                        }
+                        LayoutKey::Unicode(ch) => {
+                            if !shortcut_mods.is_empty() {
+                                return Err(format!(
+                                    "key {ch:?} needs a modifier on the target's keyboard layout and cannot combine with a shortcut"
+                                ));
+                            }
+                            let mut buf = [0u16; 2];
+                            let units = ch.encode_utf16(&mut buf);
+                            let flags = KEYEVENTF_UNICODE | if is_up { KEYEVENTF_KEYUP } else { 0 };
+                            if is_up {
+                                for &unit in units.iter().rev() {
+                                    out.push(Record::Key {
+                                        vk: 0,
+                                        scan: unit,
+                                        flags,
+                                    });
+                                }
+                            } else {
+                                for &unit in units.iter() {
+                                    out.push(Record::Key {
+                                        vk: 0,
+                                        scan: unit,
+                                        flags,
+                                    });
+                                }
+                            }
+                        }
                     },
-                };
-                let mut flags = if is_extended(key) { KEYEVENTF_EXTENDEDKEY } else { 0 };
-                if matches!(e, PlannedEvent::KeyUp { .. }) {
-                    flags |= KEYEVENTF_KEYUP;
                 }
-                out.push(Record::Key { vk, scan: 0, flags });
             }
             PlannedEvent::Unicode { text } => {
                 // UTF-16 units straight to the window: the clipboard and the
@@ -699,16 +779,32 @@ mod tests {
                 .len(),
             1
         );
-        assert!(records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).is_err());
+        assert_eq!(
+            records(&ev(PlannedEvent::KeyDown { key: ";".into() }), screen).unwrap(),
+            vec![Record::Key {
+                vk: 0,
+                scan: ';' as u16,
+                flags: KEYEVENTF_UNICODE
+            }]
+        );
     }
 
     #[test]
-    fn layout_keys_resolve_without_extra_modifiers() {
+    fn layout_keys_resolve_and_fallback_to_unicode_for_altgr_and_shifted() {
         // US layout: ';' is VK_OEM_1 (0xBA) unshifted; ':' needs Shift (0x01BA).
         assert_eq!(layout_vk(';', 0x00BA).unwrap(), 0xBA);
         assert!(layout_vk(':', 0x01BA).is_err());
-        assert!(layout_vk('@', 0x0632).is_err(), "AltGr (ctrl+alt) refused");
+        assert!(layout_vk('@', 0x0632).is_err(), "strict layout_vk refuses AltGr");
         assert!(layout_vk('§', -1).is_err());
+
+        assert_eq!(resolve_layout_key(';', Some(0x00BA)), LayoutKey::Vk(0xBA));
+        assert_eq!(resolve_layout_key(':', Some(0x01BA)), LayoutKey::Unicode(':'));
+        assert_eq!(resolve_layout_key('@', Some(0x0632)), LayoutKey::Unicode('@'));
+        assert_eq!(resolve_layout_key('€', Some(0x0645)), LayoutKey::Unicode('€'));
+        assert_eq!(resolve_layout_key('{', Some(0x07BA)), LayoutKey::Unicode('{'));
+        assert_eq!(resolve_layout_key('§', Some(-1)), LayoutKey::Unicode('§'));
+        assert_eq!(resolve_layout_key('§', None), LayoutKey::Unicode('§'));
+
         let screen = [0, 0, 1920, 1080];
         let us = |c: char| Some(if c == ';' { 0x00BA } else { 0x01BA });
         let r = records_with(&[PlannedEvent::KeyDown { key: ";".into() }], screen, &us).unwrap();
@@ -720,7 +816,133 @@ mod tests {
                 flags: 0
             }]
         );
-        assert!(records_with(&[PlannedEvent::KeyDown { key: ":".into() }], screen, &us).is_err());
+        // Standalone shifted ':' goes via KEYEVENTF_UNICODE without injecting Shift.
+        let r = records_with(
+            &[
+                PlannedEvent::KeyDown { key: ":".into() },
+                PlannedEvent::KeyUp { key: ":".into() },
+            ],
+            screen,
+            &us,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            vec![
+                Record::Key {
+                    vk: 0,
+                    scan: ':' as u16,
+                    flags: KEYEVENTF_UNICODE
+                },
+                Record::Key {
+                    vk: 0,
+                    scan: ':' as u16,
+                    flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                },
+            ]
+        );
+        // Shortcut + shifted/AltGr key cannot combine with KEYEVENTF_UNICODE and is refused.
+        assert!(
+            records_with(
+                &[
+                    PlannedEvent::KeyDown { key: "control".into() },
+                    PlannedEvent::KeyDown { key: ":".into() },
+                ],
+                screen,
+                &us,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn international_italian_german_french_altgr_and_accented_keys_work() {
+        let screen = [0, 0, 1920, 1080];
+        // Simulated Italian QWERTY VkKeyScanExW responses:
+        // Unshifted accented vowels: è (0x00BA), ò (0x00C0), à (0x00DE), ù (0x00BF)
+        // AltGr (0x06): @ (0x06C0), # (0x06DE), € (0x0645), [ (0x06BA), ] (0x06BB)
+        // Shift+AltGr (0x07): { (0x07BA), } (0x07BB)
+        let italian = |c: char| -> Option<i16> {
+            Some(match c {
+                'è' => 0x00BA,
+                'ò' => 0x00C0,
+                'à' => 0x00DE,
+                'ù' => 0x00BF,
+                '@' => 0x06C0,
+                '#' => 0x06DE,
+                '€' => 0x0645,
+                '[' => 0x06BA,
+                ']' => 0x06BB,
+                '{' => 0x07BA,
+                '}' => 0x07BB,
+                _ => -1,
+            })
+        };
+
+        // AltGr and Shift+AltGr symbols emit KEYEVENTF_UNICODE (never Ctrl+Alt VKs,
+        // so modifier_guard is never falsely tripped).
+        for ch in ['@', '#', '€', '[', ']', '{', '}'] {
+            let events = [
+                PlannedEvent::KeyDown { key: ch.to_string() },
+                PlannedEvent::KeyUp { key: ch.to_string() },
+            ];
+            let recs = records_with(&events, screen, &italian).unwrap();
+            assert_eq!(
+                recs,
+                vec![
+                    Record::Key {
+                        vk: 0,
+                        scan: ch as u16,
+                        flags: KEYEVENTF_UNICODE
+                    },
+                    Record::Key {
+                        vk: 0,
+                        scan: ch as u16,
+                        flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                    },
+                ],
+                "AltGr char {ch}"
+            );
+        }
+
+        // Unshifted Italian accented keys resolve to their direct VK.
+        for (ch, vk) in [('è', 0xBA), ('ò', 0xC0), ('à', 0xDE), ('ù', 0xBF)] {
+            let recs = records_with(&[PlannedEvent::KeyDown { key: ch.to_string() }], screen, &italian).unwrap();
+            assert_eq!(recs, vec![Record::Key { vk, scan: 0, flags: 0 }], "Italian {ch}");
+        }
+
+        // Typing full Italian/German/French text uses KEYEVENTF_UNICODE for every char.
+        let text = "user@esempio.it #1 42€ [èàòù] {ßäöü} çé";
+        let recs = records_with(&[PlannedEvent::Unicode { text: text.into() }], screen, &italian).unwrap();
+        assert_eq!(recs.len(), text.encode_utf16().count() * 2);
+        assert!(recs.iter().all(|r| matches!(
+            r,
+            Record::Key { vk: 0, flags, .. } if flags & KEYEVENTF_UNICODE != 0
+        )));
+
+        // German/French AltGr characters with no layout (or AltGr scan 0x06xx) also work.
+        let german_french = |c: char| -> Option<i16> {
+            Some(match c {
+                '@' | '€' | '[' | ']' | '{' | '}' | '#' => 0x0651,
+                'ß' | 'ä' | 'ö' | 'ü' | 'ç' | 'é' => 0x00DB,
+                _ => -1,
+            })
+        };
+        for ch in ['@', '#', '€', '[', ']', '{', '}'] {
+            let recs = records_with(&[PlannedEvent::KeyDown { key: ch.to_string() }], screen, &german_french).unwrap();
+            assert_eq!(
+                recs,
+                vec![Record::Key {
+                    vk: 0,
+                    scan: ch as u16,
+                    flags: KEYEVENTF_UNICODE
+                }]
+            );
+        }
+
+        // altgr key name resolves to VK_RMENU (0xA5) and is extended.
+        assert_eq!(virtual_key("altgr").unwrap(), Vk::Code(0xA5));
+        assert!(is_extended("altgr"));
     }
 
     #[test]

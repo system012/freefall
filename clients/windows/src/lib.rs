@@ -22,10 +22,13 @@
 
 pub mod background;
 pub mod brain;
+pub mod cred;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod open;
 pub mod uia;
+pub mod update;
 pub mod winlist;
 
 #[cfg(windows)]
@@ -60,8 +63,8 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let (a, allow_drive) = match runner::parse_args_ext(&args) {
+        Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("{e}");
             return 2;
@@ -72,16 +75,20 @@ pub fn main() -> i32 {
         // --fake never starts a brain: it is the Start menu entry's check
         // for one that already answers.
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
+        let extras = runner::RunExtras {
+            allow_drive,
+            ..Default::default()
+        };
+        runner::run_with_extras(CLIENT_NAME, &a, backends, RunHooks::fake(), extras, print).map_err(explain)
     } else {
-        run_real(&a, print)
+        run_real(&a, allow_drive, print)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, allow_drive: bool, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let mut started = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     if let Some(b) = &started {
@@ -90,7 +97,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         }
     }
     eprintln!("{}", disclosure(a));
-    let result = real(a, print);
+    let result = real(a, allow_drive, print);
     match &mut started {
         // The brain this run started: if it died, its own output says why.
         Some(b) => result.map_err(|e| match b.exited() {
@@ -112,7 +119,7 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, allow_drive: bool, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -123,11 +130,16 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    let extras = runner::RunExtras {
+        allow_drive,
+        opener: Some(Box::new(win::open::WinOpener)),
+        ..Default::default()
+    };
+    runner::run_with_extras(CLIENT_NAME, a, backends, hooks, extras, output)
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(_: &Args, _: bool, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -173,7 +185,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), |_| {})
+            real(&runner::parse_args(&[]).unwrap(), false, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

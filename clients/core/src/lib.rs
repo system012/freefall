@@ -18,4 +18,5 @@ pub mod safety;
 pub mod session;
 pub mod transport;
 
+pub use serde_json;
 pub use session::{Client, ClientConfig};

@@ -12,8 +12,19 @@ import certifi
 from websockets.asyncio.client import connect
 
 from ..config import ws_proxy
+from ._http import _safe_error_text
 from .base import ProviderError, StreamTiming
 from .openai_responses import image_part
+
+
+def _realtime_ws_url(base_url: str, model: str) -> str:
+    if base_url.startswith("https://"):
+        ws_base = "wss://" + base_url[len("https://") :]
+    elif base_url.startswith("http://"):
+        ws_base = "ws://" + base_url[len("http://") :]
+    else:
+        ws_base = base_url
+    return ws_base + "/realtime?" + urlencode({"model": model})
 
 
 class OpenAIRealtime:
@@ -35,11 +46,14 @@ class OpenAIRealtime:
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800, audio=None):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
-        url = self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
+        url = _realtime_ws_url(self.base_url, self.model)
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
         async with connect(
             url,
-            ssl=ssl.create_default_context(cafile=certifi.where()),
+            ssl=ssl_ctx,
             additional_headers={"Authorization": f"Bearer {key}"},
             proxy=ws_proxy(url),
         ) as ws:
@@ -109,7 +123,13 @@ class OpenAIRealtime:
                     self.timing.mark_token()
                     yield event["delta"]
                 elif event["type"] == "error":
-                    raise ProviderError(f"Realtime error: {event['error'].get('code')}")
+                    err = event.get("error") or {}
+                    reason = (
+                        _safe_error_text(json.dumps({"error": err}).encode(), limit=200)
+                        if isinstance(err, dict)
+                        else ""
+                    )
+                    raise ProviderError(f"Realtime error: {reason or err.get('code') or 'error'}")
                 elif event["type"] == "response.done":
                     self.timing.mark_done()
                     status = event["response"]["status"]

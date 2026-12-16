@@ -1042,3 +1042,106 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn interactive_confirm_handler_overrides_default_deny_and_respects_kill() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.set_confirm_handler(Box::new(|req| req.summary.contains("allow")));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "allow send", "countdown_s": 30}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "cmd_id": "c2", "summary": "delete file", "countdown_s": 30}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+}
+
+#[test]
+fn opener_overlay_and_observer_integrate_with_session() {
+    use freefall_client_core::fakes::{FakeOpener, FakeOverlay};
+    use freefall_client_core::lines::{DrawCommand, DrawShape};
+    use freefall_client_core::session::{ClientEvent, ClientObserver, ClientStateKind};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingObserver(Rc<RefCell<Vec<ClientEvent>>>);
+    impl ClientObserver for RecordingObserver {
+        fn on_event(&mut self, event: &ClientEvent) {
+            self.0.borrow_mut().push(event.clone());
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+
+    let opener = FakeOpener::default();
+    let opened = opener.opened.clone();
+    let overlay = FakeOverlay::default();
+    let drawn = overlay.drawn.clone();
+    let clears = overlay.clears.clone();
+    let events = Rc::new(RefCell::new(Vec::new()));
+
+    let mut c = Client::new(cfg, client_end, backends);
+    c.set_opener(Box::new(opener));
+    c.set_overlay(Box::new(overlay));
+    c.set_observer(Box::new(RecordingObserver(events.clone())));
+    c.start(Duration::from_secs(1)).unwrap();
+
+    let create = brain.expect("session.create");
+    assert!(
+        create["capabilities"].as_array().unwrap().contains(&json!("draw")),
+        "draw capability advertised when overlay supports draw"
+    );
+
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "open \"Notepad\""},
+            {"cmd_id": "c2", "line": "box 10 20 100 50 \"Here\" color=blue"},
+            {"cmd_id": "c3", "line": "clear"},
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["observed"]["via"], json!("open"));
+    assert_eq!(r[1]["ok"], json!(true));
+    assert_eq!(r[1]["observed"]["via"], json!("draw"));
+    assert_eq!(r[2]["ok"], json!(true));
+    assert_eq!(opened.borrow().as_slice(), &[("Notepad".to_string(), None)]);
+    assert_eq!(drawn.borrow().len(), 1);
+    assert!(matches!(&drawn.borrow()[0], DrawCommand::Shape(s) if s.shape == DrawShape::Box));
+    assert_eq!(*clears.borrow(), 1);
+
+    brain.say("computer.label.updated", json!({"label": "Working"}));
+    c.pump(T).unwrap();
+    brain.say("say", json!({"text": "Done!"}));
+    c.pump(T).unwrap();
+
+    let obs = events.borrow();
+    assert!(
+        obs.iter()
+            .any(|e| matches!(e, ClientEvent::StateChanged(ClientStateKind::Idle)))
+    );
+    assert!(
+        obs.iter()
+            .any(|e| matches!(e, ClientEvent::StateChanged(ClientStateKind::Working)))
+    );
+    assert!(obs.iter().any(|e| matches!(e, ClientEvent::Say(s) if s == "Done!")));
+    assert!(obs.iter().any(|e| matches!(e, ClientEvent::Draw(DrawCommand::Clear))));
+}

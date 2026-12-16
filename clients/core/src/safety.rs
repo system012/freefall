@@ -134,6 +134,10 @@ pub enum ConfirmPolicy {
     Approve,
 }
 
+/// Pluggable confirmation callback (for GUI or interactive CLI prompts).
+/// Returns `true` to approve or `false` to deny the request.
+pub type ConfirmHandler = Box<dyn FnMut(&crate::protocol::ConfirmRequest) -> bool>;
+
 /// May a command with `cmd_mode` run in a session in `session_mode`?
 /// Err is the `bad_command` reason sent back.
 pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: bool, bound: bool) -> Result<(), String> {

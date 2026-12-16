@@ -120,11 +120,14 @@ def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
 KEYLESS_VENDORS = {"openai-compatible"}
 
 
+OPENAI_DEFAULT_STT_MODEL = "gpt-4o-mini-transcribe"
+
+
 class OpenAITranscription:
     def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai", language: str = ""):
-        self.model = model
+        self.model = model or (OPENAI_DEFAULT_STT_MODEL if vendor == "openai" else "")
         self.vendor = vendor
-        self.name = f"{vendor}:{model}"
+        self.name = f"{vendor}:{self.model}"
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
@@ -157,7 +160,13 @@ class OpenAITranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise RuntimeError("STT returned unreadable answer") from exc
+        if not isinstance(body, dict):
+            raise RuntimeError("STT returned unreadable answer")
+        return (body.get("text") or "").strip()
 
 
 class GeminiTranscription:

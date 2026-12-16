@@ -84,8 +84,10 @@ def acting() -> Iterator[None]:
     holds it, LockUnavailable if the lock file cannot be opened."""
     path = lock_path()
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        from .._win32 import ensure_private_dir, open_private_file
+
+        ensure_private_dir(path.parent, parents=True)
+        fd = open_private_file(path, os.O_CREAT | os.O_RDWR)
     except OSError as exc:
         raise LockUnavailable(exc) from None
     try:

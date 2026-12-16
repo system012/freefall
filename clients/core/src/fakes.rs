@@ -224,3 +224,41 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         handles,
     )
 }
+
+pub type OpenedLog = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
+/// Fake [`SystemOpen`] that records opened targets.
+#[derive(Default, Clone)]
+pub struct FakeOpener {
+    pub opened: OpenedLog,
+}
+
+impl crate::backend::SystemOpen for FakeOpener {
+    fn open(&mut self, target: &str, private_app: Option<&str>) -> Result<&'static str, String> {
+        self.opened
+            .borrow_mut()
+            .push((target.to_string(), private_app.map(str::to_string)));
+        Ok("open")
+    }
+}
+
+/// Fake [`OverlayBackend`] that records draw commands and clears.
+#[derive(Default, Clone)]
+pub struct FakeOverlay {
+    pub drawn: Rc<RefCell<Vec<crate::lines::DrawCommand>>>,
+    pub clears: Rc<RefCell<u32>>,
+}
+
+impl crate::backend::OverlayBackend for FakeOverlay {
+    fn supports_draw(&self) -> bool {
+        true
+    }
+    fn draw(&mut self, cmd: &crate::lines::DrawCommand, _mapping: Option<crate::plan::Mapping>) -> Result<(), String> {
+        self.drawn.borrow_mut().push(cmd.clone());
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        *self.clears.borrow_mut() += 1;
+        Ok(())
+    }
+}

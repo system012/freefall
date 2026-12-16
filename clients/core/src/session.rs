@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
-use crate::lines::{self, Line};
+use crate::backend::{AxAction, Backends, NoopOverlay, OverlayBackend, SystemOpen, UnsupportedOpener};
+use crate::lines::{self, DrawCommand, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmHandler, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -44,6 +44,53 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
         }
     }
+}
+
+/// High-level client state for UI/tray/overlay observers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientStateKind {
+    Idle,
+    Listening,
+    Thinking,
+    Working,
+    Confirming,
+    Paused,
+    Error,
+    Done,
+}
+
+impl ClientStateKind {
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.to_ascii_lowercase().as_str() {
+            "idle" => Some(Self::Idle),
+            "listening" => Some(Self::Listening),
+            "thinking" | "planning" => Some(Self::Thinking),
+            "working" | "acting" | "running" | "guiding" => Some(Self::Working),
+            "confirming" | "waiting" => Some(Self::Confirming),
+            "paused" | "stopped" => Some(Self::Paused),
+            "error" => Some(Self::Error),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+}
+
+/// Live session events pushed to a [`ClientObserver`] (GUI, tray, overlay).
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    StateChanged(ClientStateKind),
+    Label(String),
+    Say(String),
+    TaskUpdated(TaskUpdated),
+    ConfirmRequest(ConfirmRequest),
+    Draw(DrawCommand),
+    Error { code: String, message: String },
+    Stopped(String),
+}
+
+/// Receives live session transitions and draw/say/confirm events.
+pub trait ClientObserver {
+    fn on_event(&mut self, event: &ClientEvent);
 }
 
 /// Drains the user's input since the last call (the OS monitor).
@@ -87,6 +134,10 @@ pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
     b: Backends,
+    opener: Box<dyn SystemOpen>,
+    overlay: Box<dyn OverlayBackend>,
+    confirm_handler: Option<ConfirmHandler>,
+    observer: Option<Box<dyn ClientObserver>>,
     started: Instant,
     ids: u64,
     pub session: Option<String>,
@@ -124,6 +175,10 @@ impl<T: Transport> Client<T> {
             cfg,
             t,
             b,
+            opener: Box::new(UnsupportedOpener),
+            overlay: Box::new(NoopOverlay),
+            confirm_handler: None,
+            observer: None,
             started: Instant::now(),
             ids: 0,
             session: None,
@@ -144,6 +199,28 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+        }
+    }
+
+    pub fn set_opener(&mut self, opener: Box<dyn SystemOpen>) {
+        self.opener = opener;
+    }
+
+    pub fn set_overlay(&mut self, overlay: Box<dyn OverlayBackend>) {
+        self.overlay = overlay;
+    }
+
+    pub fn set_confirm_handler(&mut self, handler: ConfirmHandler) {
+        self.confirm_handler = Some(handler);
+    }
+
+    pub fn set_observer(&mut self, observer: Box<dyn ClientObserver>) {
+        self.observer = Some(observer);
+    }
+
+    fn emit(&mut self, event: ClientEvent) {
+        if let Some(obs) = self.observer.as_mut() {
+            obs.on_event(&event);
         }
     }
 
@@ -178,6 +255,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.overlay.supports_draw() {
+            capabilities.push("draw".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -336,7 +416,10 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.emit(ClientEvent::StateChanged(ClientStateKind::Idle));
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -346,15 +429,37 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.emit(ClientEvent::Label(l.label.clone()));
+                if let Some(state) = ClientStateKind::from_label(&l.label) {
+                    self.emit(ClientEvent::StateChanged(state));
+                }
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.emit(ClientEvent::Say(s.text.clone()));
+            }
+            BrainEvent::Error(e) => {
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+                self.emit(ClientEvent::Error {
+                    code: e.code.clone(),
+                    message: e.message.clone(),
+                });
+                self.emit(ClientEvent::StateChanged(ClientStateKind::Error));
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                self.emit(ClientEvent::StateChanged(ClientStateKind::Confirming));
+                self.emit(ClientEvent::ConfirmRequest(r.clone()));
+                let approved = if self.stopped {
+                    false
+                } else if let Some(handler) = self.confirm_handler.as_mut() {
+                    handler(r)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -387,7 +492,13 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                self.emit(ClientEvent::TaskUpdated(t.clone()));
+                if t.state == "done" {
+                    self.emit(ClientEvent::StateChanged(ClientStateKind::Done));
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -452,6 +563,21 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Draw(cmd) = line {
+            let mapping = c
+                .frame_seq
+                .or(c.seq)
+                .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+                .or_else(|| self.frames.back().map(|(_, m)| *m));
+            if matches!(cmd, DrawCommand::Clear) {
+                self.overlay.clear()?;
+            } else {
+                self.overlay.draw(&cmd, mapping)?;
+            }
+            self.emit(ClientEvent::Draw(cmd));
+            let via = if self.overlay.supports_draw() { "draw" } else { "noop" };
+            return Ok(json!({ "via": via }));
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -557,19 +683,24 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; otherwise the
+    /// platform [`SystemOpen`] backend launches it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
-        {
-            return Err("off_target_app".into());
-        }
+        let private_app = match &self.cfg.scope {
+            CaptureScope::Private { name: target, .. } => {
+                if app(name) != app(target) {
+                    return Err("off_target_app".into());
+                }
+                Some(target.clone())
+            }
+            CaptureScope::FullScreen { .. } => None,
+        };
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let via = self.opener.open(name, private_app.as_deref())?;
+        Ok(json!({ "via": via }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -659,6 +790,8 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.emit(ClientEvent::Stopped("Esc pressed twice".into()));
+                self.emit(ClientEvent::StateChanged(ClientStateKind::Paused));
                 NackScope::Escape
             }
         };
