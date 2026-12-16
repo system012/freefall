@@ -1,7 +1,8 @@
 @echo off
-rem Freefall (the Start menu entry): start the bundled brain in its own window
-rem unless one already answers, then ask for tasks and run each one with the
-rem Windows client in its default mode, dry-run: nothing is clicked or typed.
+rem Freefall (Terminal Preview CLI fallback): start the bundled brain in its own
+rem window unless one already answers, then ask for tasks and run each one with
+rem the Windows CLI client in its default mode, dry-run: nothing is clicked or
+rem typed. The primary "Freefall" Start menu entry launches bin\freefall-app.exe.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion

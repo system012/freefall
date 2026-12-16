@@ -1,0 +1,394 @@
+//! Per-monitor topmost transparent click-through Companion & ConfirmPill `OverlayPanel`.
+//!
+//! Security & UX invariants enforced here:
+//! - `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` (never steals focus).
+//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` toggleable by `let_model_see_freefall`.
+//! - Dynamic hit-testing for `ConfirmPill` (`Cancel` / `Now`) and `LabelPill` (`Stop`).
+//! - `GetMessageExtraInfo() == EVENT_TAG` guard drops agent-injected clicks/keys.
+//! - `BuddyModel`'s 0.5 s settle window + `Return` key rejection + `Esc` cancel are preserved.
+
+use std::sync::Once;
+
+use freefall_client_core::safety::EVENT_TAG;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetMessageExtraInfo,
+    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::ui::buddy::{BuddyFrame, BuddyModel, ConfirmKeyAction, ConfirmRejectReason};
+use crate::ui::layout::{ConfirmPillLayout, LabelPillLayout, Rect, layout_confirm_pill, layout_label_pill};
+use crate::ui::theme::{BASE_DPI, Palette, ThemeConfig};
+use crate::win::d2d::{
+    D2dContext, draw_confirm_pill, draw_drop_shape, draw_label_pill, draw_speech_bubble, read_wic_bitmap_bgra,
+};
+
+static OVERLAY_CLASS_ONCE: Once = Once::new();
+const OVERLAY_CLASS_NAME: windows::core::PCWSTR = w!("FreefallOverlayPanel");
+
+/// Action produced when the user clicks an interactive pill on `OverlayPanel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayAction {
+    ConfirmApproved(String),
+    ConfirmRejected(ConfirmRejectReason),
+    ConfirmCancelled(String),
+    StopRequested,
+}
+
+/// Topmost per-pixel alpha overlay window hosting the animated Drop, LabelPill,
+/// ConfirmPill, and SpeechBubble.
+pub struct OverlayPanel {
+    hwnd: HWND,
+    bounds: Rect,
+    dpi: f32,
+    click_through: bool,
+    exclude_from_capture: bool,
+    last_confirm_layout: Option<ConfirmPillLayout>,
+    last_label_layout: Option<LabelPillLayout>,
+}
+
+impl OverlayPanel {
+    /// Creates a topmost, non-activating, per-pixel alpha overlay window covering `bounds` (in physical px).
+    pub fn create(bounds: Option<Rect>, let_model_see_freefall: bool) -> Result<Self, String> {
+        register_overlay_class();
+        let rect = bounds.unwrap_or_else(primary_screen_rect);
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+
+        // SAFETY: standard Win32 popup window creation with registered class.
+        let hwnd = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            CreateWindowExW(
+                ex_style,
+                OVERLAY_CLASS_NAME,
+                w!("Freefall Companion"),
+                WS_POPUP,
+                rect.x as i32,
+                rect.y as i32,
+                rect.w.max(1.0) as i32,
+                rect.h.max(1.0) as i32,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("OverlayPanel CreateWindowExW: {e}"))?
+        };
+
+        let mut panel = Self {
+            hwnd,
+            bounds: rect,
+            dpi: BASE_DPI,
+            click_through: true,
+            exclude_from_capture: !let_model_see_freefall,
+            last_confirm_layout: None,
+            last_label_layout: None,
+        };
+        panel.set_exclude_from_capture(!let_model_see_freefall)?;
+        Ok(panel)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub fn is_excluded_from_capture(&self) -> bool {
+        self.exclude_from_capture
+    }
+
+    pub fn show(&self) {
+        // SAFETY: SW_SHOWNOACTIVATE shows the overlay without stealing foreground focus.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: hides the overlay window.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Toggles `WDA_EXCLUDEFROMCAPTURE` based on `exclude` (`!settings.let_model_see_freefall`).
+    pub fn set_exclude_from_capture(&mut self, exclude: bool) -> Result<(), String> {
+        let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        // SAFETY: valid HWND owned by this process.
+        unsafe {
+            SetWindowDisplayAffinity(self.hwnd, affinity)
+                .map_err(|e| format!("OverlayPanel SetWindowDisplayAffinity: {e}"))?;
+        }
+        self.exclude_from_capture = exclude;
+        Ok(())
+    }
+
+    /// Dynamically toggles `WS_EX_TRANSPARENT` depending on whether the pointer `(px, py)`
+    /// is over an interactive `ConfirmPill` or `LabelPill` Stop button.
+    pub fn update_hit_test(&mut self, px: f32, py: f32, buddy: &mut BuddyModel, t: f64) {
+        let over_confirm = self.last_confirm_layout.is_some_and(|l| l.pill.contains(px, py));
+        if let Some(confirm) = buddy.confirm_mut() {
+            confirm.set_hovered(over_confirm, t);
+        }
+        let over_stop = self.last_label_layout.is_some_and(|l| l.stop_btn.contains(px, py));
+        let want_click_through = !(over_confirm || over_stop);
+        if want_click_through != self.click_through {
+            set_ws_ex_transparent(self.hwnd, want_click_through);
+            self.click_through = want_click_through;
+        }
+    }
+
+    /// Handles a mouse click at screen DIP `(px, py)` with strict `EVENT_TAG` + 0.5 s settle guards.
+    pub fn handle_click(
+        &self,
+        px: f32,
+        py: f32,
+        buddy: &mut BuddyModel,
+        t: f64,
+        executor_posting: bool,
+    ) -> Option<OverlayAction> {
+        // SAFETY: GetMessageExtraInfo returns the current thread message's extra info tag.
+        let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+        if extra_info == EVENT_TAG {
+            return Some(OverlayAction::ConfirmRejected(ConfirmRejectReason::InjectedInput));
+        }
+
+        if let Some(layout) = self.last_confirm_layout {
+            if layout.cancel_btn.contains(px, py) {
+                if let Some(reply) = buddy.cancel_confirm(t) {
+                    return Some(OverlayAction::ConfirmCancelled(reply.confirm_id));
+                }
+            } else if layout.now_btn.contains(px, py) {
+                return match buddy.approve_confirm(t, extra_info, executor_posting) {
+                    Ok(reply) => Some(OverlayAction::ConfirmApproved(reply.confirm_id)),
+                    Err(reason) => Some(OverlayAction::ConfirmRejected(reason)),
+                };
+            }
+        }
+        if let Some(layout) = self.last_label_layout
+            && layout.stop_btn.contains(px, py)
+        {
+            return Some(OverlayAction::StopRequested);
+        }
+        None
+    }
+
+    /// Routes a key press (`vk`) to the active `ConfirmPill`: `Return` NEVER approves, `Esc` cancels.
+    pub fn handle_key(&self, vk: u16, buddy: &mut BuddyModel, t: f64) -> ConfirmKeyAction {
+        // SAFETY: reads extra info for current message to reject agent-injected keys.
+        let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+        buddy.handle_confirm_key(vk, t, extra_info)
+    }
+
+    /// Renders `frame` using Direct2D into a premultiplied BGRA bitmap and presents via `UpdateLayeredWindow`.
+    pub fn render(&mut self, ctx: &D2dContext, frame: &BuddyFrame, theme: ThemeConfig) -> Result<(), String> {
+        let w = self.bounds.w.max(1.0) as u32;
+        let h = self.bounds.h.max(1.0) as u32;
+        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
+        let palette = Palette::for_config(theme);
+
+        self.last_confirm_layout = None;
+        self.last_label_layout = None;
+
+        // SAFETY: paired BeginDraw/EndDraw on valid D2D render target.
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+
+        let draw_res = (|| -> Result<(), String> {
+            draw_drop_shape(&rt, &ctx.factory, &ctx.dwrite, frame, &palette, theme)?;
+            if let Some(confirm) = &frame.confirm {
+                let est_w = (confirm.summary.chars().count() as f32 * 7.2).clamp(60.0, 220.0);
+                let layout = layout_confirm_pill(frame.center, self.bounds, est_w);
+                draw_confirm_pill(&rt, &ctx.factory, &ctx.dwrite, &layout, confirm, &palette)?;
+                self.last_confirm_layout = Some(layout);
+            } else if let Some(label) = &frame.label_text {
+                let est_w = (label.chars().count() as f32 * 7.2).clamp(36.0, 240.0);
+                let layout = layout_label_pill(frame.center, self.bounds, est_w);
+                draw_label_pill(&rt, &ctx.dwrite, &layout, frame, &palette)?;
+                self.last_label_layout = Some(layout);
+            }
+            if let Some(bubble) = &frame.bubble {
+                draw_speech_bubble(&rt, &ctx.dwrite, frame.center, bubble, &palette)?;
+            }
+            Ok(())
+        })();
+
+        // SAFETY: completes D2D draw batch.
+        let end_res = unsafe { rt.EndDraw(None, None) };
+        draw_res?;
+        end_res.map_err(|e| format!("OverlayPanel EndDraw: {e}"))?;
+
+        let (bw, bh, pixels) = read_wic_bitmap_bgra(&bitmap)?;
+        present_layered_bgra(self.hwnd, self.bounds.x as i32, self.bounds.y as i32, bw, bh, &pixels)
+    }
+}
+
+impl Drop for OverlayPanel {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: destroys the HWND owned by this OverlayPanel.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+pub(crate) fn primary_screen_rect() -> Rect {
+    // SAFETY: GetSystemMetrics queries primary monitor dimensions.
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as f32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as f32;
+        Rect::new(0.0, 0.0, w, h)
+    }
+}
+
+pub(crate) fn set_ws_ex_transparent(hwnd: HWND, enable: bool) {
+    // SAFETY: updates extended window style without activating or moving the window.
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT.0 as isize;
+        let next = if enable { cur | bit } else { cur & !bit };
+        if next != cur {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Presents a premultiplied 32bpp BGRA pixel buffer onto a `WS_EX_LAYERED` window via `UpdateLayeredWindow`.
+pub(crate) fn present_layered_bgra(
+    hwnd: HWND,
+    dst_x: i32,
+    dst_y: i32,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<(), String> {
+    let expected = (width as usize) * (height as usize) * 4;
+    if bgra.len() < expected || width == 0 || height == 0 {
+        return Ok(());
+    }
+    // SAFETY: GDI DC and top-down DIBSection are created, blitted via UpdateLayeredWindow, and cleaned up.
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| format!("CreateDIBSection: {e}"))?;
+        if !bits.is_null() {
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, expected);
+        }
+        let old = SelectObject(mem_dc, hbmp.into());
+        let dst_pt = POINT { x: dst_x, y: dst_y };
+        let src_pt = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let res = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            Some(&dst_pt),
+            Some(&size),
+            Some(mem_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        res.map_err(|e| format!("UpdateLayeredWindow: {e}"))
+    }
+}
+
+fn register_overlay_class() {
+    OVERLAY_CLASS_ONCE.call_once(|| {
+        // SAFETY: registers a simple Win32 window class once per process.
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(overlay_wndproc),
+                hInstance: hinst,
+                lpszClassName: OVERLAY_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+}
+
+unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: default Win32 message dispatch.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Helper to query window rect in screen coordinates (used by tests and anchor code).
+pub fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    // SAFETY: valid out-pointer.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc)
+            .ok()
+            .map(|()| rc)
+    }
+}

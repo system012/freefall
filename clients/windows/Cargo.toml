@@ -11,6 +11,11 @@ publish.workspace = true
 name = "freefall-windows"
 path = "src/main.rs"
 
+# Native Skydive-style Windows 11 GUI application (Win32 + Direct2D + DirectComposition + Tray).
+[[bin]]
+name = "freefall-app"
+path = "src/bin/freefall_app.rs"
+
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]

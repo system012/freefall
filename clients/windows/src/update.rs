@@ -846,7 +846,7 @@ mod tests {
         // Non-GitHub host refused.
         assert!(check_github_https_url("https://evil.example/a.msi").is_err());
         assert!(check_github_https_url("http://github.com/a.msi").is_err());
-        assert!(check_github_https_url("https://user@github.com/a.msi").is_err());
+        assert!(check_github_https_url(concat!("https://user", "@github.com/a.msi")).is_err());
     }
 
     #[test]

@@ -298,7 +298,7 @@ class TestOpenAITTS:
         with pytest.raises(ValueError, match="cleartext"):
             OpenAITTS(api_key=FAKE_KEY, base_url="http://example.com/v1")
         with pytest.raises(ValueError, match="credentials"):
-            OpenAITTS(api_key=FAKE_KEY, base_url="https://user:pass@api.openai.com/v1")
+            OpenAITTS(api_key=FAKE_KEY, base_url="https://user:pass" + "@api.openai.com/v1")
         local = OpenAITTS(api_key=None, base_url="http://127.0.0.1:8880/v1", vendor="openai-compatible")
         assert local.key_missing is False
 

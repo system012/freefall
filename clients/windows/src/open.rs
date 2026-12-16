@@ -431,8 +431,8 @@ mod tests {
 
     #[test]
     fn resolves_folders_apps_and_enforces_private_mode() {
-        let home = r"C:\Users\Alice";
-        let is_folder = |p: &str| p == r"C:\Users\Alice\Downloads" || p == r"C:\Users\Alice\Desktop";
+        let home = r"C:\Users\runneradmin";
+        let is_folder = |p: &str| p == r"C:\Users\runneradmin\Downloads" || p == r"C:\Users\runneradmin\Desktop";
         let find_app = |name: &str| match normalize_app_name(name).as_str() {
             "notepad" => Some(AppTarget::Path(r"C:\Windows\notepad.exe".into())),
             "calculator" => Some(AppTarget::StoreApp(
@@ -443,11 +443,11 @@ mod tests {
 
         assert_eq!(
             resolve("Downloads", home, None, &is_folder, &find_app).unwrap(),
-            OpenTarget::Folder(r"C:\Users\Alice\Downloads".into())
+            OpenTarget::Folder(r"C:\Users\runneradmin\Downloads".into())
         );
         assert_eq!(
             resolve(r"~\Desktop", home, None, &is_folder, &find_app).unwrap(),
-            OpenTarget::Folder(r"C:\Users\Alice\Desktop".into())
+            OpenTarget::Folder(r"C:\Users\runneradmin\Desktop".into())
         );
         assert_eq!(
             resolve("Notepad", home, None, &is_folder, &find_app).unwrap(),

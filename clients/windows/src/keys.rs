@@ -912,7 +912,7 @@ mod tests {
         }
 
         // Typing full Italian/German/French text uses KEYEVENTF_UNICODE for every char.
-        let text = "user@esempio.it #1 42€ [èàòù] {ßäöü} çé";
+        let text = "user@example.com #1 42€ [èàòù] {ßäöü} çé";
         let recs = records_with(&[PlannedEvent::Unicode { text: text.into() }], screen, &italian).unwrap();
         assert_eq!(recs.len(), text.encode_utf16().count() * 2);
         assert!(recs.iter().all(|r| matches!(

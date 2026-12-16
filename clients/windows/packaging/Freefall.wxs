@@ -1,15 +1,18 @@
 <!--
-  Freefall for Windows: the client binary and the bundled brain (python.org's
-  signed embeddable CPython with the brain and its pinned dependencies). WiX
-  Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
-  files and passes the three variables below.
-  Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
-  where Freefall went and how to start it. Apps and features lists it.
+  Freefall for Windows: the native GUI app (freefall-app.exe), the CLI client
+  (freefall-windows.exe), and the bundled brain (python.org's signed embeddable
+  CPython with the brain and its pinned dependencies). WiX Toolset 5 and its UI
+  extension, built by build-msi.ps1, which stages the files and passes the three
+  variables below.
+  Per-machine install into Program Files; bin\ goes on PATH. The Start menu
+  entry "Freefall" launches bin\freefall-app.exe directly (no cmd.exe flash);
+  "Freefall (Terminal Preview)" runs freefall.cmd for CLI dry-run fallback.
+  The installer shows the license, progress, and a last page that says where
+  Freefall went and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
-  entry and the Apps and features entry, and removes it (check-msi.ps1).
+  entries, smoke-tests freefall-app.exe, checks the Apps and features entry,
+  and removes it (check-msi.ps1).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -33,7 +36,8 @@
       <Directory Id="INSTALLFOLDER" Name="Freefall" />
     </StandardDirectory>
 
-    <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall.cmd, freefall-brain.cmd, LICENSE.txt. -->
+    <!-- Everything build-msi.ps1 staged: bin\ (freefall-app.exe, freefall-windows.exe,
+         freefall-brain.cmd), brain\, freefall.cmd, freefall-brain.cmd, LICENSE.txt. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>
@@ -42,15 +46,22 @@
       <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
-    <!-- The Start menu entry, for all users (ProgramMenuFolder is the common
-         Start menu in a per-machine install). cmd.exe runs the launcher, so
-         no new program ships for it. A shortcut's component needs a registry
-         key path under HKCU (ICE43), as in WiX's own Start menu example. -->
+    <!-- Start menu entries, for all users (ProgramMenuFolder is the common
+         Start menu in a per-machine install). "Freefall" launches the native
+         GUI app directly (no cmd.exe flash); "Freefall (Terminal Preview)"
+         keeps the CLI dry-run launcher accessible. A shortcut's component
+         needs a registry key path under HKCU (ICE43), as in WiX's own Start
+         menu example. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
         <Shortcut Id="FreefallStart"
                   Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
+                  Description="Launch Freefall"
+                  Target="[INSTALLFOLDER]bin\freefall-app.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="FreefallTerminalPreviewStart"
+                  Name="Freefall (Terminal Preview)"
+                  Description="Start the Freefall brain in a terminal and run dry-run tasks"
                   Target="[INSTALLFOLDER]freefall.cmd"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />

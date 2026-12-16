@@ -4,12 +4,18 @@
 pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod d2d;
+pub mod draw_win;
 pub mod hotkeys;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
 pub mod open;
+pub mod overlay_win;
 pub mod probe;
+pub mod shell_win;
+pub mod shots;
+pub mod tray;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

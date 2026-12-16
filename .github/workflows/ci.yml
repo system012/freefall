@@ -136,6 +136,19 @@ jobs:
             echo "== $t"
             e2e --exact "$t" --test-threads=1 --nocapture
           done
+      - name: Windows UI Direct2D snapshots (offscreen WIC render)
+        if: runner.os == 'Windows'
+        env:
+          FREEFALL_UI_SHOTS_DIR: clients/windows/out-shots
+        run: rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test ui_snapshots -- --nocapture
+      - name: Upload Windows UI snapshots
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-ui-shots
+          path: clients/windows/out-shots
+          if-no-files-found: error
+          retention-days: 7
 
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
