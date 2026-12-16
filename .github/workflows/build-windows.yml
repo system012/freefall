@@ -1,0 +1,60 @@
+# Manual Windows MSI build for quick installer testing without running the full
+# macOS/Linux CI matrix. Builds Freefall-<version>-x64.msi, installs and
+# smoke-tests it via check-msi.ps1, writes SHA256SUMS, and uploads dist/ as an
+# artifact. Read-only token, no secrets, actions pinned by commit.
+name: Build Windows MSI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build-msi:
+    name: build-msi
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the MSI
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python
+      - name: Install, smoke-test, check, and remove the MSI
+        shell: pwsh
+        run: |
+          $msis = @(Get-ChildItem -Path "clients/windows/packaging/out" -Filter "Freefall-*-x64.msi")
+          if ($msis.Count -ne 1) { throw "expected 1 MSI in clients/windows/packaging/out, found $($msis.Count)" }
+          clients/windows/packaging/check-msi.ps1 -Msi $msis[0].FullName
+      - name: Stage MSI and SHA256SUMS
+        shell: pwsh
+        run: |
+          $msis = @(Get-ChildItem -Path "clients/windows/packaging/out" -Filter "Freefall-*-x64.msi")
+          if ($msis.Count -ne 1) { throw "expected 1 MSI in clients/windows/packaging/out, found $($msis.Count)" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dest = Join-Path "dist" $msis[0].Name
+          Copy-Item -LiteralPath $msis[0].FullName -Destination $dest
+          $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $($msis[0].Name)"
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "SHA256SUMS"), "$line`n")
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

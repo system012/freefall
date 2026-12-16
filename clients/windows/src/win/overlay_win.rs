@@ -7,6 +7,8 @@
 //! - `GetMessageExtraInfo() == EVENT_TAG` guard drops agent-injected clicks/keys.
 //! - `BuddyModel`'s 0.5 s settle window + `Return` key rejection + `Esc` cancel are preserved.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Once;
 
 use freefall_client_core::safety::EVENT_TAG;
@@ -22,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -35,6 +38,38 @@ use crate::win::d2d::{
 
 static OVERLAY_CLASS_ONCE: Once = Once::new();
 const OVERLAY_CLASS_NAME: windows::core::PCWSTR = w!("FreefallOverlayPanel");
+
+/// Raw Win32 input event captured in `overlay_wndproc` together with its exact `GetMessageExtraInfo()` tag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverlayWindowEvent {
+    LeftDown { x: f32, y: f32, extra_info: i64 },
+    KeyDown { vk: u16, extra_info: i64 },
+}
+
+thread_local! {
+    static OVERLAY_EVENTS: RefCell<HashMap<isize, Vec<OverlayWindowEvent>>> = RefCell::new(HashMap::new());
+}
+
+fn push_overlay_event(hwnd: HWND, event: OverlayWindowEvent) {
+    OVERLAY_EVENTS.with(|map| {
+        map.borrow_mut().entry(hwnd.0 as isize).or_default().push(event);
+    });
+}
+
+fn take_overlay_events(hwnd: HWND) -> Vec<OverlayWindowEvent> {
+    OVERLAY_EVENTS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&(hwnd.0 as isize))
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
+}
+
+fn remove_overlay_events(hwnd: HWND) {
+    OVERLAY_EVENTS.with(|map| {
+        map.borrow_mut().remove(&(hwnd.0 as isize));
+    });
+}
 
 /// Action produced when the user clicks an interactive pill on `OverlayPanel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +194,11 @@ impl OverlayPanel {
         }
     }
 
+    /// Drains queued Win32 mouse/keyboard events captured by `overlay_wndproc`.
+    pub fn drain_events(&self) -> Vec<OverlayWindowEvent> {
+        take_overlay_events(self.hwnd)
+    }
+
     /// Handles a mouse click at screen DIP `(px, py)` with strict `EVENT_TAG` + 0.5 s settle guards.
     pub fn handle_click(
         &self,
@@ -170,6 +210,19 @@ impl OverlayPanel {
     ) -> Option<OverlayAction> {
         // SAFETY: GetMessageExtraInfo returns the current thread message's extra info tag.
         let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+        self.handle_click_with_extra(px, py, extra_info, buddy, t, executor_posting)
+    }
+
+    /// Handles a mouse click at screen DIP `(px, py)` using the `extra_info` captured in `overlay_wndproc`.
+    pub fn handle_click_with_extra(
+        &self,
+        px: f32,
+        py: f32,
+        extra_info: i64,
+        buddy: &mut BuddyModel,
+        t: f64,
+        executor_posting: bool,
+    ) -> Option<OverlayAction> {
         if extra_info == EVENT_TAG {
             return Some(OverlayAction::ConfirmRejected(ConfirmRejectReason::InjectedInput));
         }
@@ -198,6 +251,11 @@ impl OverlayPanel {
     pub fn handle_key(&self, vk: u16, buddy: &mut BuddyModel, t: f64) -> ConfirmKeyAction {
         // SAFETY: reads extra info for current message to reject agent-injected keys.
         let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+        self.handle_key_with_extra(vk, extra_info, buddy, t)
+    }
+
+    /// Routes a key press (`vk`) with the `extra_info` captured in `overlay_wndproc`.
+    pub fn handle_key_with_extra(&self, vk: u16, extra_info: i64, buddy: &mut BuddyModel, t: f64) -> ConfirmKeyAction {
         buddy.handle_confirm_key(vk, t, extra_info)
     }
 
@@ -254,6 +312,7 @@ impl OverlayPanel {
 impl Drop for OverlayPanel {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
+            remove_overlay_events(self.hwnd);
             // SAFETY: destroys the HWND owned by this OverlayPanel.
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -378,6 +437,24 @@ fn register_overlay_class() {
 }
 
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            // SAFETY: reads extra info of the currently dispatched input message.
+            let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+            push_overlay_event(hwnd, OverlayWindowEvent::LeftDown { x, y, extra_info });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            // SAFETY: reads extra info of the currently dispatched input message.
+            let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
+            push_overlay_event(hwnd, OverlayWindowEvent::KeyDown { vk, extra_info });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     // SAFETY: default Win32 message dispatch.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

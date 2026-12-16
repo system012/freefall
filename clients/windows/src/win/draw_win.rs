@@ -7,6 +7,8 @@
 //!   single `Esc` clears all drawings.
 //! - `WDA_EXCLUDEFROMCAPTURE` controlled independently by `draw_visible`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     MF_STRING, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -33,6 +35,39 @@ const DRAW_CLASS_NAME: windows::core::PCWSTR = w!("FreefallDrawPanel");
 const MENU_ERASE_ONE: usize = 101;
 const MENU_ERASE_WINDOW: usize = 102;
 const MENU_ERASE_ALL: usize = 103;
+
+/// Raw Win32 input event captured in `draw_wndproc`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrawWindowEvent {
+    LeftDown { x: f32, y: f32 },
+    RightDown { x: f32, y: f32 },
+    KeyDown { vk: u16 },
+}
+
+thread_local! {
+    static DRAW_EVENTS: RefCell<HashMap<isize, Vec<DrawWindowEvent>>> = RefCell::new(HashMap::new());
+}
+
+fn push_draw_event(hwnd: HWND, event: DrawWindowEvent) {
+    DRAW_EVENTS.with(|map| {
+        map.borrow_mut().entry(hwnd.0 as isize).or_default().push(event);
+    });
+}
+
+fn take_draw_events(hwnd: HWND) -> Vec<DrawWindowEvent> {
+    DRAW_EVENTS.with(|map| {
+        map.borrow_mut()
+            .get_mut(&(hwnd.0 as isize))
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
+}
+
+fn remove_draw_events(hwnd: HWND) {
+    DRAW_EVENTS.with(|map| {
+        map.borrow_mut().remove(&(hwnd.0 as isize));
+    });
+}
 
 /// Per-monitor topmost transparent drawing overlay z-ordered below `OverlayPanel`.
 pub struct DrawPanel {
@@ -84,6 +119,14 @@ impl DrawPanel {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub fn drain_events(&self) -> Vec<DrawWindowEvent> {
+        take_draw_events(self.hwnd)
     }
 
     pub fn hovered_id(&self) -> Option<&str> {
@@ -233,6 +276,7 @@ impl DrawPanel {
 impl Drop for DrawPanel {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
+            remove_draw_events(self.hwnd);
             // SAFETY: destroys the HWND owned by this DrawPanel.
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -260,6 +304,26 @@ fn register_draw_class() {
 }
 
 unsafe extern "system" fn draw_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            push_draw_event(hwnd, DrawWindowEvent::LeftDown { x, y });
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            push_draw_event(hwnd, DrawWindowEvent::RightDown { x, y });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            push_draw_event(hwnd, DrawWindowEvent::KeyDown { vk });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     // SAFETY: default Win32 message dispatch.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
