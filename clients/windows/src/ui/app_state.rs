@@ -97,9 +97,8 @@ pub enum CaptureScopeSetting {
 
 /// Current persisted settings schema version.
 /// - Version 1 migrates legacy `follow_cursor: true` installs to `false` once.
-/// - Version 2 normalized ChatGPT plan defaults (`"default"`) and STT/TTS defaults.
-/// - Version 3 restores the official `"gpt-6-luna"` slug for OpenAI if v2 migrated it to `"gpt-4o"`.
-pub const SETTINGS_VERSION: u32 = 3;
+/// - Version 2 normalizes ChatGPT plan defaults (`"default"`) and empty STT/TTS defaults.
+pub const SETTINGS_VERSION: u32 = 2;
 
 /// DPI scale factor relative to Windows 96 DPI baseline (`>= 1.0`).
 pub fn dpi_scale(dpi: f32) -> f32 {
@@ -376,10 +375,6 @@ impl AppSettings {
         // One-time migration from pre-v2 installs: ChatGPT plan uses "default".
         if loaded_version < 2 && s.provider == ProviderId::ChatGptPlan && s.model == "gpt-6-luna" {
             s.model = "default".to_string();
-        }
-        // One-time migration from v2 installs: restore official "gpt-6-luna" for OpenAI.
-        if loaded_version < 3 && s.provider == ProviderId::OpenAi && s.model == "gpt-4o" {
-            s.model = "gpt-6-luna".to_string();
         }
         s.settings_version = loaded_version.max(SETTINGS_VERSION);
 

@@ -752,29 +752,29 @@ fn tray_event_classification_never_double_fires_under_v4() {
 }
 
 #[test]
-fn settings_v2_to_v3_migration_and_brain_launch_options() {
-    assert_eq!(SETTINGS_VERSION, 3);
+fn settings_v1_to_v2_migration_and_brain_launch_options() {
+    assert_eq!(SETTINGS_VERSION, 2);
 
-    // v2 OpenAI install with temporary "gpt-4o" migrates back to official "gpt-6-luna", empty stt/tts normalized.
-    let v2_openai = r#"{
-        "settings_version": 2,
+    // v1 OpenAI install preserves "gpt-6-luna" and normalizes empty stt/tts.
+    let v1_openai = r#"{
+        "settings_version": 1,
         "provider": "openai",
-        "model": "gpt-4o",
+        "model": "gpt-6-luna",
         "stt_model": "",
         "tts_model": "   ",
         "follow_cursor": true
     }"#;
-    let migrated = AppSettings::from_json_str(v2_openai).expect("v2 openai json");
-    assert_eq!(migrated.settings_version, 3);
+    let migrated = AppSettings::from_json_str(v1_openai).expect("v1 openai json");
+    assert_eq!(migrated.settings_version, 2);
     assert_eq!(migrated.model, "gpt-6-luna");
     assert_eq!(migrated.stt_model, "gpt-4o-mini-transcribe");
     assert_eq!(migrated.tts_model, "gpt-4o-mini-tts");
-    assert!(migrated.follow_cursor, "v2 opt-in preserved on v2->v3 migration");
+    assert!(migrated.follow_cursor, "v1 opt-in preserved on v1->v2 migration");
 
     // v1 ChatGPT plan install with legacy "gpt-6-luna" upgrades to "default".
     let v1_chatgpt = r#"{"settings_version": 1, "provider": "chatgpt-plan", "model": "gpt-6-luna"}"#;
     let migrated_cg = AppSettings::from_json_str(v1_chatgpt).expect("v1 chatgpt json");
-    assert_eq!(migrated_cg.settings_version, 3);
+    assert_eq!(migrated_cg.settings_version, 2);
     assert_eq!(migrated_cg.model, "default");
 
     // Default settings -> valid OpenAI brain launch options with official GPT-6 Luna & Realtime 2.1 slugs.
