@@ -14,9 +14,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMSBT_MAINWINDOW,
+    DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::DataExchange::{
@@ -214,6 +215,51 @@ pub fn apply_win11_style(hwnd: HWND, backdrop: BackdropKind, dark_mode: bool) {
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&raw const sb).cast(),
             std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+}
+
+/// Configures a per-pixel-alpha `WS_EX_LAYERED` popup window (`CommandBarWindow`, `PopoverWindow`)
+/// so DWM does NOT draw a rectangular Acrylic backdrop, 8px corner frame, or non-client border
+/// behind the transparent corners of our custom Direct2D pill/card.
+pub fn apply_win11_layered_style(hwnd: HWND, dark_mode: bool) {
+    let dark = BOOL::from(dark_mode);
+    let ncrp: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+    let sb: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+    let border_none: u32 = DWMWA_COLOR_NONE;
+    // SAFETY: valid HWND and properly sized stack values passed to DwmSetWindowAttribute.
+    // Unsupported attributes on Windows 10 are ignored gracefully.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&raw const ncrp).cast(),
+            std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const sb).cast(),
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_none).cast(),
+            std::mem::size_of::<u32>() as u32,
         );
     }
 }
@@ -425,7 +471,7 @@ impl CommandBarWindow {
             )
             .map_err(|e| format!("CommandBarWindow CreateWindowExW: {e}"))?
         };
-        apply_win11_style(hwnd, BackdropKind::Acrylic, theme.mode == ThemeMode::Dark);
+        apply_win11_layered_style(hwnd, theme.mode == ThemeMode::Dark);
         let dpi = window_dpi(hwnd);
         Ok(Self {
             hwnd,
@@ -632,7 +678,7 @@ impl PopoverWindow {
             )
             .map_err(|e| format!("PopoverWindow CreateWindowExW: {e}"))?
         };
-        apply_win11_style(hwnd, BackdropKind::Acrylic, theme.mode == ThemeMode::Dark);
+        apply_win11_layered_style(hwnd, theme.mode == ThemeMode::Dark);
         let dpi = window_dpi(hwnd);
         Ok(Self {
             hwnd,

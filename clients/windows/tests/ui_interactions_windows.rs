@@ -308,7 +308,6 @@ fn test_popover_idle_vs_listening_pixels_and_left_up_events() {
     use freefall_windows::ui::layout::{POPOVER_W, PopoverContentFlags, layout_popover};
     use freefall_windows::ui::theme::Palette;
     use freefall_windows::win::d2d::{draw_popover, read_wic_bitmap_bgra};
-    use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
     win::init().expect("win::init");
     let ctx = D2dContext::new().expect("D2dContext::new");
@@ -338,21 +337,21 @@ fn test_popover_idle_vs_listening_pixels_and_left_up_events() {
             PopoverContentFlags {
                 has_banner: true,
                 has_answer: false,
-                active_steps: 0,
+                has_active_task: false,
                 recent_count: 0,
             },
         );
         let w = POPOVER_W as u32;
         let h = layout.window.h.ceil() as u32;
-        let (bmp, rt) = ctx.create_offscreen_target(w, h, 96.0).expect("offscreen target");
+        let (bmp, rt) = ctx.create_wic_target(w, h, 96.0).expect("wic target");
         // SAFETY: paired BeginDraw/EndDraw on owned WIC render target.
         unsafe {
             rt.BeginDraw();
-            let rt_base: ID2D1RenderTarget = rt.clone().into();
-            draw_popover(&rt_base, &ctx.d2d_factory, &ctx.dwrite, &layout, &state, &palette).expect("draw_popover");
+            draw_popover(&rt, &ctx.factory, &ctx.dwrite, &layout, &state, &palette).expect("draw_popover");
             rt.EndDraw(None, None).expect("EndDraw");
         }
-        read_wic_bitmap_bgra(&bmp).expect("read_wic_bitmap_bgra")
+        let (_, _, pixels) = read_wic_bitmap_bgra(&bmp).expect("read_wic_bitmap_bgra");
+        pixels
     };
 
     let idle_px = render_popover_bgra(false, 0.0);
@@ -394,5 +393,122 @@ fn test_popover_idle_vs_listening_pixels_and_left_up_events() {
     assert!(
         evs.iter().any(|e| matches!(e, ShellWindowEvent::LeftUp { .. })),
         "expected LeftUp in {evs:?}"
+    );
+}
+
+#[test]
+fn test_command_bar_pill_has_transparent_corners_and_no_dwm_rect_backdrop() {
+    use freefall_windows::ui::layout::{COMMAND_BAR_H, COMMAND_BAR_W, layout_command_bar};
+    use freefall_windows::ui::theme::Palette;
+    use freefall_windows::win::d2d::{CommandBarVisualState, draw_command_bar, read_wic_bitmap_bgra};
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMSBT_NONE,
+        DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmGetWindowAttribute,
+    };
+
+    win::init().expect("win::init");
+    let theme = ThemeConfig {
+        mode: freefall_windows::ui::ThemeMode::Dark,
+        ..Default::default()
+    };
+
+    // 1. Real Win32 CommandBarWindow must NOT have rectangular Win11 Acrylic backdrop or 8px DWM rounding.
+    let bar = CommandBarWindow::create(None, theme).expect("CommandBarWindow::create");
+    // SAFETY: querying DWM attributes on our owned CommandBarWindow HWND.
+    unsafe {
+        let mut sb = DWM_SYSTEMBACKDROP_TYPE(99);
+        if DwmGetWindowAttribute(
+            bar.hwnd(),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw mut sb).cast(),
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok()
+        {
+            assert_eq!(
+                sb, DWMSBT_NONE,
+                "CommandBarWindow must disable DWM system backdrop so no gray rectangle appears behind pill corners"
+            );
+        }
+
+        let mut corner = DWM_WINDOW_CORNER_PREFERENCE(99);
+        if DwmGetWindowAttribute(
+            bar.hwnd(),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw mut corner).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+        .is_ok()
+        {
+            assert_eq!(
+                corner, DWMWCP_DONOTROUND,
+                "CommandBarWindow must disable DWM 8px corner rounding on its per-pixel-alpha HWND"
+            );
+        }
+
+        let mut ncrp = DWMNCRENDERINGPOLICY(99);
+        if DwmGetWindowAttribute(
+            bar.hwnd(),
+            DWMWA_NCRENDERING_POLICY,
+            (&raw mut ncrp).cast(),
+            std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
+        )
+        .is_ok()
+        {
+            assert_eq!(
+                ncrp, DWMNCRP_DISABLED,
+                "CommandBarWindow must disable DWM non-client frame rendering"
+            );
+        }
+    }
+
+    // 2. Direct2D per-pixel-alpha render must leave all 4 outer corners strictly transparent (alpha == 0)
+    //    while the pill interior is opaque enough (>= 230/255) to float cleanly without DWM Acrylic.
+    let ctx = D2dContext::new().expect("D2dContext::new");
+    let palette = Palette::for_config(theme);
+    let layout = layout_command_bar(
+        Rect::new(0.0, 0.0, COMMAND_BAR_W, COMMAND_BAR_H),
+        Some((0.0, 0.0)),
+        false,
+    );
+    let state = CommandBarVisualState {
+        input_text: String::new(),
+        mode: Mode::DryRun,
+        listening: false,
+        active: false,
+        audio_level: 0.0,
+        time_secs: 0.0,
+    };
+    let w = COMMAND_BAR_W as u32;
+    let h = COMMAND_BAR_H as u32;
+    let (bmp, rt) = ctx.create_wic_target(w, h, 96.0).expect("wic target");
+    // SAFETY: paired BeginDraw/EndDraw with transparent clear matching CommandBarWindow::render.
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }));
+        draw_command_bar(&rt, &ctx.dwrite, &layout, &state, &palette).expect("draw_command_bar");
+        rt.EndDraw(None, None).expect("EndDraw");
+    }
+    let (bw, bh, pixels) = read_wic_bitmap_bgra(&bmp).expect("read_wic_bitmap_bgra");
+    let alpha_at = |x: u32, y: u32| -> u8 { pixels[((y * bw + x) * 4 + 3) as usize] };
+
+    for (cx, cy) in [(0, 0), (bw - 1, 0), (0, bh - 1), (bw - 1, bh - 1), (2, 2), (bw - 3, 2)] {
+        assert_eq!(
+            alpha_at(cx, cy),
+            0,
+            "outer corner ({cx}, {cy}) must be 100% transparent (alpha == 0)"
+        );
+    }
+    let center_alpha = alpha_at(bw / 2, bh / 2);
+    assert!(
+        center_alpha >= 230,
+        "pill interior must stay crisp and opaque without DWM Acrylic (got alpha={center_alpha})"
     );
 }

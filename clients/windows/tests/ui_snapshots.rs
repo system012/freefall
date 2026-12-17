@@ -37,7 +37,7 @@ fn renders_all_direct2d_ui_snapshots_and_verifies_themes_and_hwnds() {
     };
 
     let reports = win::shots::render_all_shots(&out_dir).expect("render_all_shots");
-    assert_eq!(reports.len(), 27, "expected 15 UI shots + 12 flight frames");
+    assert_eq!(reports.len(), 28, "expected 16 UI shots + 12 flight frames");
 
     let mut by_name = HashMap::new();
     for r in &reports {

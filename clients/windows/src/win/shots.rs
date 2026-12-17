@@ -85,10 +85,16 @@ pub fn render_all_shots(out_dir: &Path) -> Result<Vec<ShotReport>, String> {
         ..Default::default()
     };
 
-    let mut reports = Vec::with_capacity(27);
+    let mut reports = Vec::with_capacity(28);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_dark.png", dark)?);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_light.png", light)?);
     reports.push(render_command_bar_shot(&ctx, out_dir, "command_bar_dark.png", dark)?);
+    reports.push(render_command_bar_floating_shot(
+        &ctx,
+        out_dir,
+        "command_bar_floating_dark.png",
+        dark,
+    )?);
     reports.push(render_command_bar_shot(&ctx, out_dir, "command_bar_light.png", light)?);
     reports.push(render_popover_shot(&ctx, out_dir, "popover_dark.png", dark)?);
     reports.push(render_popover_shot(&ctx, out_dir, "popover_light.png", light)?);
@@ -380,6 +386,45 @@ fn render_command_bar_shot(
         };
         crate::win::d2d::set_rt_transform(rt, [1.0, 0.0, 0.0, 1.0, 50.0, 90.0]);
         draw_command_bar(rt, &ctx.dwrite, &active_layout, &active_state, &palette)?;
+        crate::win::d2d::set_rt_transform(rt, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        Ok(())
+    })
+}
+
+/// Renders the idle Command Bar pill at 200% HiDPI floating over a dark-blue Windows desktop
+/// background (matching a per-pixel-alpha layered window with DWM backdrop/corners disabled).
+fn render_command_bar_floating_shot(
+    ctx: &D2dContext,
+    out_dir: &Path,
+    name: &str,
+    theme: ThemeConfig,
+) -> Result<ShotReport, String> {
+    let palette = Palette::for_config(theme);
+    let dpi = BASE_DPI * 2.0;
+    let pad_x = 18.0f32;
+    let pad_y = 15.0f32;
+    let w_dip = COMMAND_BAR_W + pad_x * 2.0;
+    let h_dip = COMMAND_BAR_H + pad_y * 2.0;
+    let w_px = (w_dip * 2.0).round() as u32;
+    let h_px = (h_dip * 2.0).round() as u32;
+    let desktop_blue = Color::from_hex(0x06256E);
+
+    finish_and_save_dpi(ctx, out_dir, name, w_px, h_px, dpi, desktop_blue, |rt| {
+        let layout = layout_command_bar(
+            Rect::new(0.0, 0.0, COMMAND_BAR_W, COMMAND_BAR_H),
+            Some((0.0, 0.0)),
+            false,
+        );
+        let state = CommandBarVisualState {
+            input_text: String::new(),
+            mode: Mode::DryRun,
+            listening: false,
+            active: false,
+            audio_level: 0.0,
+            time_secs: 0.0,
+        };
+        crate::win::d2d::set_rt_transform(rt, [1.0, 0.0, 0.0, 1.0, pad_x, pad_y]);
+        draw_command_bar(rt, &ctx.dwrite, &layout, &state, &palette)?;
         crate::win::d2d::set_rt_transform(rt, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         Ok(())
     })

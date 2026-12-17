@@ -1288,15 +1288,17 @@ pub fn draw_command_bar(
     palette: &Palette,
 ) -> Result<(), String> {
     let bounds = Rect::new(0.0, 0.0, layout.window.w, layout.window.h);
-    let radius = bounds.h * 0.5;
+    let pill = bounds.inset(0.5, 0.5);
+    let radius = pill.h * 0.5;
+    let pill_fill = palette.material_tint.with_alpha(palette.material_tint.a.max(0.94));
 
-    fill_rounded(rt, bounds, radius, palette.material_tint)?;
+    fill_rounded(rt, pill, radius, pill_fill)?;
     let border_col = if state.listening {
         palette.canopy.with_alpha(0.65)
     } else {
         palette.hairline_strong
     };
-    stroke_rounded(rt, bounds.inset(0.5, 0.5), radius, border_col, 1.0)?;
+    stroke_rounded(rt, pill, radius, border_col, 1.0)?;
 
     // Mic / animated 4-bar waveform circle (28 DIP).
     let mic_cx = layout.mic_btn.x + layout.mic_btn.w * 0.5;
@@ -1464,8 +1466,9 @@ pub fn draw_popover(
     palette: &Palette,
 ) -> Result<(), String> {
     let bounds = Rect::new(0.0, 0.0, layout.window.w, layout.window.h);
-    fill_rounded(rt, bounds, RADIUS_POPOVER, palette.surface)?;
-    stroke_rounded(rt, bounds.inset(0.5, 0.5), RADIUS_POPOVER, palette.hairline_strong, 1.0)?;
+    let card = bounds.inset(0.5, 0.5);
+    fill_rounded(rt, card, RADIUS_POPOVER, palette.surface)?;
+    stroke_rounded(rt, card, RADIUS_POPOVER, palette.hairline_strong, 1.0)?;
 
     // 1. Header: Drop mark + "Freefall" + status pill + gear button.
     draw_drop_mark(
