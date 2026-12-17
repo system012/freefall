@@ -15,7 +15,10 @@ Specs:
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import math
+import sys
 import time
 from typing import Any, AsyncIterator, Protocol
 
@@ -23,6 +26,7 @@ import httpx
 
 from ..config import Config, check_base_url, split_spec
 from ..providers._http import _safe_error_text, client
+from ..redact import redact
 from .stt import KEYLESS_VENDORS, VENDOR_LABELS, pcm_to_wav
 
 DEFAULT_TTS_MODEL = "gpt-4o-mini-tts"
@@ -231,3 +235,37 @@ def tts_available(config: Config, spec: str | None = None) -> bool:
         return not missing_tts_key(make_tts(spec or DEFAULT_TTS_SPEC, config))
     except ValueError:
         return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Synthesize text to 24 kHz mono PCM16LE on stdout (used by native clients)."""
+    parser = argparse.ArgumentParser(prog="python -m freefall.audio.tts")
+    parser.add_argument("--text", required=True, help="Text to synthesize")
+    parser.add_argument("--spec", default=DEFAULT_TTS_SPEC, help="TTS spec (e.g. openai:gpt-4o-mini-tts)")
+    parser.add_argument("--voice", default=DEFAULT_TTS_VOICE, help="Voice name")
+    parser.add_argument("--speed", type=float, default=1.0, help="Playback speed (0.25..4.0)")
+    args = parser.parse_args(argv)
+
+    cfg = Config()
+    try:
+        tts = make_tts(args.spec, cfg, voice=args.voice, speed=args.speed)
+        pcm = asyncio.run(tts.synthesize(args.text))
+    except MissingTTSKey as exc:
+        vendor = split_spec(args.spec)[0]
+        envs = cfg.key_envs.get(vendor, [])
+        env_hint = f" (set {envs[0]})" if envs else ""
+        msg = " ".join(redact(f"{exc}{env_hint}").split())
+        sys.stderr.write(f"{msg}\n")
+        return 1
+    except Exception as exc:
+        msg = " ".join(redact(f"{type(exc).__name__}: {exc}").split())
+        sys.stderr.write(f"{msg}\n")
+        return 1
+
+    sys.stdout.buffer.write(pcm)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

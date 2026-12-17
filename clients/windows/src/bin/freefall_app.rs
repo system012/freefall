@@ -137,7 +137,8 @@ mod gui {
     use freefall_client_core::transport::WsTransport;
     use freefall_windows::brain::{self, BrainLaunchOptions, StartedBrain};
     use freefall_windows::ui::app_state::{
-        CaptureScopeSetting, ClockBreakdown, PointerTolerance, StepRecord, StepStatus, SttEngine, TaskRecord, TtsEngine,
+        CaptureScopeSetting, ClockBreakdown, PointerTolerance, StepRecord, StepStatus, SttEngine, TaskRecord,
+        TtsEngine, format_brain_launch_options,
     };
     use freefall_windows::ui::layout::{
         CommandBarLayout, HISTORY_H, HISTORY_W, HistoryLayout, ONBOARDING_H, ONBOARDING_W, PopoverLayout, SETTINGS_H,
@@ -157,7 +158,8 @@ mod gui {
     use freefall_windows::win;
     use freefall_windows::win::audio::{
         WasapiCapture, WasapiPlayback, WinRtSpeechTts, list_capture_devices, open_microphone_privacy_settings,
-        probe_microphone_detail, sample_microphone_peak_rms,
+        pcm16_duration_secs, probe_microphone_detail, sample_microphone_peak_rms, synthesize_openai_tts_pcm16,
+        synthesize_winrt_tts_pcm16,
     };
     use freefall_windows::win::d2d::{
         CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
@@ -213,6 +215,8 @@ mod gui {
             auto_start_brain: bool,
             draw_visible: bool,
             confirmations: bool,
+            tts_enabled: bool,
+            tts_engine: TtsEngine,
             capture_scope: CaptureScopeSetting,
             brain_opts: BrainLaunchOptions,
             restart_brain: bool,
@@ -303,6 +307,8 @@ mod gui {
         drive_consent: bool,
         draw_visible: bool,
         confirmations: bool,
+        tts_enabled: bool,
+        tts_engine: TtsEngine,
         capture_scope: CaptureScopeSetting,
         brain_opts: BrainLaunchOptions,
         cmd_rx: Receiver<UiToSession>,
@@ -319,10 +325,31 @@ mod gui {
         drive_consent: bool,
         draw_visible: bool,
         confirmations: bool,
+        tts_enabled: bool,
+        tts_engine: TtsEngine,
         capture_scope: CaptureScopeSetting,
         brain_opts: BrainLaunchOptions,
         started_brain: Option<StartedBrain>,
         need_brain_start: bool,
+    }
+
+    fn stop_brain_for_restart(st: &mut WorkerConfigState, ui_tx: &Sender<SessionToUi>) {
+        st.started_brain = None;
+        if let Ok(addr) = freefall_client_core::transport::loopback_addr(&st.brain_url) {
+            let stopped = brain::wait_until_stopped(addr, Duration::from_secs(3));
+            if !stopped && brain::listening(addr) {
+                let msg = format!(
+                    "External brain on port {} — close it to apply new key/model",
+                    addr.port()
+                );
+                let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(msg.clone())));
+                let _ = ui_tx.send(SessionToUi::ClientEvent(ClientEvent::Error {
+                    code: "external_brain".into(),
+                    message: msg,
+                }));
+            }
+        }
+        st.need_brain_start = st.auto_start_brain;
     }
 
     fn spawn_session_worker(args: SessionWorkerArgs) -> JoinHandle<()> {
@@ -340,6 +367,8 @@ mod gui {
             drive_consent,
             draw_visible,
             confirmations,
+            tts_enabled,
+            tts_engine,
             capture_scope,
             brain_opts,
             cmd_rx,
@@ -357,6 +386,8 @@ mod gui {
             drive_consent,
             draw_visible,
             confirmations,
+            tts_enabled,
+            tts_engine,
             capture_scope,
             brain_opts,
             started_brain: None,
@@ -369,10 +400,23 @@ mod gui {
                 st.need_brain_start = false;
                 let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Connecting));
                 if st.auto_start_brain {
-                    st.started_brain =
-                        brain::ensure_with_options(&st.brain_url, &exe, Duration::from_secs(10), &st.brain_opts)
-                            .ok()
-                            .flatten();
+                    match brain::ensure_with_options(&st.brain_url, &exe, Duration::from_secs(45), &st.brain_opts) {
+                        Ok(started) => {
+                            st.started_brain = started;
+                        }
+                        Err(err) => {
+                            let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(err.clone())));
+                            let _ = ui_tx.send(SessionToUi::ClientEvent(ClientEvent::Error {
+                                code: "brain_start".into(),
+                                message: err,
+                            }));
+                            if !sleep_or_handle_idle(Duration::from_secs(5), &cmd_rx, &mut st, &ui_tx) {
+                                break;
+                            }
+                            st.need_brain_start = st.auto_start_brain;
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -381,7 +425,7 @@ mod gui {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(e)));
-                    if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st) {
+                    if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st, &ui_tx) {
                         break;
                     }
                     continue;
@@ -396,7 +440,7 @@ mod gui {
                         let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(format!(
                             "Refused Private mode target: {app_name}"
                         ))));
-                        if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st) {
+                        if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st, &ui_tx) {
                             break;
                         }
                         continue;
@@ -414,7 +458,7 @@ mod gui {
                             let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(format!(
                                 "Private app '{app_name}': {e}"
                             ))));
-                            if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st) {
+                            if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st, &ui_tx) {
                                 break;
                             }
                             continue;
@@ -429,7 +473,7 @@ mod gui {
                     let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(format!(
                         "backends: {e}"
                     ))));
-                    if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st) {
+                    if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st, &ui_tx) {
                         break;
                     }
                     continue;
@@ -442,7 +486,7 @@ mod gui {
             cfg.drive_consent = st.mode == Mode::Drive && st.drive_consent;
             cfg.confirm = ConfirmPolicy::Deny;
             cfg.enable_voice_out = true;
-            cfg.enable_tts = true;
+            cfg.enable_tts = st.tts_enabled && st.tts_engine == TtsEngine::OpenAi;
             cfg.enable_live = true;
             cfg.enable_draw_visible = st.draw_visible;
             cfg.confirmations = Some(st.confirmations);
@@ -501,7 +545,7 @@ mod gui {
                 let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(e)));
                 drop(client);
                 confirm_rx = confirm_rx_slot.lock().ok().and_then(|mut g| g.take());
-                if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st) {
+                if !sleep_or_handle_idle(Duration::from_millis(1500), &cmd_rx, &mut st, &ui_tx) {
                     break;
                 }
                 continue;
@@ -596,6 +640,8 @@ mod gui {
                             auto_start_brain: next_auto,
                             draw_visible: next_draw_visible,
                             confirmations: next_confirmations,
+                            tts_enabled: next_tts_enabled,
+                            tts_engine: next_tts_engine,
                             capture_scope: next_scope,
                             brain_opts: next_opts,
                             restart_brain,
@@ -604,12 +650,12 @@ mod gui {
                             st.auto_start_brain = next_auto;
                             st.draw_visible = next_draw_visible;
                             st.confirmations = next_confirmations;
+                            st.tts_enabled = next_tts_enabled;
+                            st.tts_engine = next_tts_engine;
                             st.capture_scope = next_scope;
                             st.brain_opts = next_opts;
                             if restart_brain {
-                                st.started_brain = None;
-                                thread::sleep(Duration::from_millis(200));
-                                st.need_brain_start = st.auto_start_brain;
+                                stop_brain_for_restart(&mut st, &ui_tx);
                             }
                             reconnect_now = true;
                             break;
@@ -688,7 +734,12 @@ mod gui {
         }
     }
 
-    fn sleep_or_handle_idle(total: Duration, cmd_rx: &Receiver<UiToSession>, st: &mut WorkerConfigState) -> bool {
+    fn sleep_or_handle_idle(
+        total: Duration,
+        cmd_rx: &Receiver<UiToSession>,
+        st: &mut WorkerConfigState,
+        ui_tx: &Sender<SessionToUi>,
+    ) -> bool {
         let deadline = Instant::now() + total;
         while Instant::now() < deadline {
             match cmd_rx.recv_timeout(Duration::from_millis(50)) {
@@ -698,6 +749,8 @@ mod gui {
                     auto_start_brain: next_auto,
                     draw_visible: next_draw_visible,
                     confirmations: next_confirmations,
+                    tts_enabled: next_tts_enabled,
+                    tts_engine: next_tts_engine,
                     capture_scope: next_scope,
                     brain_opts: next_opts,
                     restart_brain,
@@ -706,12 +759,12 @@ mod gui {
                     st.auto_start_brain = next_auto;
                     st.draw_visible = next_draw_visible;
                     st.confirmations = next_confirmations;
+                    st.tts_enabled = next_tts_enabled;
+                    st.tts_engine = next_tts_engine;
                     st.capture_scope = next_scope;
                     st.brain_opts = next_opts;
                     if restart_brain {
-                        st.started_brain = None;
-                        thread::sleep(Duration::from_millis(200));
-                        st.need_brain_start = st.auto_start_brain;
+                        stop_brain_for_restart(st, ui_tx);
                     }
                     return true;
                 }
@@ -783,7 +836,8 @@ mod gui {
                 TtsEngine::WindowsSpeech => TtsEngineChoice::WindowsSpeech,
             }
         };
-        voice.set_cloud_tts_available(true);
+        let has_openai_key = has_provider_api_key("OPENAI_API_KEY") || std::env::var_os("OPENAI_API_KEY").is_some();
+        voice.set_cloud_tts_available(has_openai_key);
         voice.set_tts_choice(choice);
     }
 
@@ -848,18 +902,6 @@ mod gui {
         }
     }
 
-    fn brain_options_for(settings: &AppSettings) -> BrainLaunchOptions {
-        let stt = match settings.stt_engine {
-            SttEngine::LocalWhisper => Some("local".to_string()),
-            SttEngine::Cloud => Some("cloud".to_string()),
-        };
-        BrainLaunchOptions {
-            provider: Some(settings.provider.as_str().to_string()),
-            stt,
-            stt_language: None,
-        }
-    }
-
     fn send_session_config(
         settings: &AppSettings,
         ask_before_acting: bool,
@@ -871,8 +913,10 @@ mod gui {
             auto_start_brain: settings.auto_start_brain,
             draw_visible: settings.draw_visible,
             confirmations: ask_before_acting,
+            tts_enabled: settings.tts_enabled,
+            tts_engine: settings.tts_engine,
             capture_scope: settings.capture_scope.clone(),
-            brain_opts: brain_options_for(settings),
+            brain_opts: format_brain_launch_options(settings),
             restart_brain,
         });
     }
@@ -889,6 +933,7 @@ mod gui {
         provider_key_saved: &mut bool,
         settings: &AppSettings,
         ask_before_acting: bool,
+        voice: &mut VoiceController<WasapiCapture, WasapiPlayback, WinRtSpeechTts>,
         ui_to_session: &Sender<UiToSession>,
     ) -> bool {
         let trimmed = draft.trim();
@@ -901,6 +946,7 @@ mod gui {
         if save_provider_api_key(key_name, trimmed).is_ok() {
             draft.clear();
             *provider_key_saved = true;
+            sync_tts_choice(voice, settings);
             send_session_config(settings, ask_before_acting, true, ui_to_session);
             true
         } else {
@@ -966,16 +1012,55 @@ mod gui {
         })
     }
 
+    fn format_reconnecting_status(reason: &str, max_chars: usize) -> String {
+        let first_line = reason
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("reconnecting");
+        let full = if first_line.starts_with("External brain") || first_line.starts_with("Brain error:") {
+            first_line.to_string()
+        } else {
+            format!("Brain error: {first_line}")
+        };
+        if full.chars().count() <= max_chars {
+            full
+        } else {
+            let truncated: String = full.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{}…", truncated.trim_end())
+        }
+    }
+
+    fn session_status_brief(status: &SessionStatus) -> String {
+        match status {
+            SessionStatus::Connecting => "Connecting to brain…".into(),
+            SessionStatus::Connected => "Connected".into(),
+            SessionStatus::Reconnecting(reason) => format_reconnecting_status(reason, 80),
+        }
+    }
+
     fn build_popover_state(
         session_status: &SessionStatus,
         frame_label: Option<&str>,
         bridge: &UiBridge,
         popover_ask_text: &str,
+        is_listening: bool,
     ) -> PopoverVisualState {
-        let status_label = match session_status {
-            SessionStatus::Connecting => "Connecting to brain…".into(),
-            SessionStatus::Reconnecting(_) => "Reconnecting…".into(),
-            SessionStatus::Connected => frame_label.unwrap_or("Ready").into(),
+        let status_label = if is_listening {
+            "Listening… click Mic or release Ctrl+Space to send".into()
+        } else {
+            match session_status {
+                SessionStatus::Connecting => "Connecting to brain…".into(),
+                SessionStatus::Reconnecting(reason) => format_reconnecting_status(reason, 56),
+                SessionStatus::Connected => match frame_label {
+                    Some(label) if !label.trim().is_empty() => label.to_string(),
+                    _ => format!(
+                        "Ready · {} ({})",
+                        bridge.settings.provider.preset().display_name,
+                        bridge.settings.model
+                    ),
+                },
+            }
         };
         PopoverVisualState {
             status_label,
@@ -1359,6 +1444,7 @@ mod gui {
         let mut ptt_watcher = PttKeyWatcher::new(hotkey_set.push_to_talk.clone());
 
         let playback = WasapiPlayback::new();
+        let playback_for_ui = playback.clone();
         let mut voice = VoiceController::new(
             WasapiCapture::new(),
             playback.clone(),
@@ -1371,6 +1457,7 @@ mod gui {
         let (confirm_reply_tx, confirm_reply_rx) = mpsc::channel::<(String, bool)>();
         let (update_tx, update_rx) = mpsc::channel::<String>();
         let (mic_test_tx, mic_test_rx) = mpsc::channel::<Result<MicTestResult, String>>();
+        let (tts_test_tx, tts_test_rx) = mpsc::channel::<Result<String, String>>();
         let cancel_confirm = Arc::new(AtomicBool::new(false));
         let mut ask_before_acting = true;
 
@@ -1381,8 +1468,10 @@ mod gui {
             drive_consent: bridge.settings.drive_consent,
             draw_visible: bridge.settings.draw_visible,
             confirmations: ask_before_acting,
+            tts_enabled: bridge.settings.tts_enabled,
+            tts_engine: bridge.settings.tts_engine,
             capture_scope: bridge.settings.capture_scope.clone(),
-            brain_opts: brain_options_for(&bridge.settings),
+            brain_opts: format_brain_launch_options(&bridge.settings),
             cmd_rx,
             ui_tx: session_to_ui_tx,
             confirm_reply_rx,
@@ -1404,6 +1493,8 @@ mod gui {
         let mut hotkey_status = probe_hotkey_conflicts(&bridge.settings);
         let mut running_apps = probe_running_apps();
         let mut update_status = "Click Check for Updates to query signed GitHub releases.".to_string();
+        let mut tts_test_status = "Verify audio playback on default output device".to_string();
+        let mut tts_testing = false;
 
         let mut onboarding_disclosure_accepted = false;
         let initial_ob_step = bridge
@@ -1479,6 +1570,15 @@ mod gui {
                 }
             }
 
+            // Drain async "Play a test reply" TTS probe results.
+            while let Ok(res) = tts_test_rx.try_recv() {
+                tts_testing = false;
+                match res {
+                    Ok(msg) => tts_test_status = msg,
+                    Err(err) => tts_test_status = err,
+                }
+            }
+
             // 1. Drain live events from the background Brain WebSocket session thread.
             while let Ok(ev) = session_to_ui_rx.try_recv() {
                 match ev {
@@ -1530,6 +1630,10 @@ mod gui {
                             _ => {}
                         }
                         bridge.on_client_event(&ce, now, now_epoch, &[]);
+                        if let ClientEvent::Error { code, message } = &ce {
+                            bridge.last_answer = Some(format!("Error ({code}): {message}"));
+                            bridge.buddy.set_state(BuddyState::Error, Some(code.clone()), now);
+                        }
                     }
                     SessionToUi::DrawOverlay(cmd) => {
                         if bridge.settings.draw_enabled {
@@ -1571,17 +1675,31 @@ mod gui {
 
             // 3. Push-to-Talk hold/release edge detection (`Ctrl+Space`).
             match ptt_watcher.poll() {
-                PttTransition::Pressed => match voice.on_ptt_press() {
-                    Ok(acts) => {
-                        dispatch_voice_actions(acts, &ui_to_session);
-                        bridge.buddy.set_state(BuddyState::Listening, None, now);
+                PttTransition::Pressed => {
+                    if !matches!(session_status, SessionStatus::Connected) {
+                        bridge.last_answer = Some(format!(
+                            "Brain not connected yet — wait for Ready ({})",
+                            session_status_brief(&session_status)
+                        ));
+                        bridge
+                            .buddy
+                            .set_state(BuddyState::Paused, Some("Waiting for brain".into()), now);
+                    } else {
+                        match voice.on_ptt_press() {
+                            Ok(acts) => {
+                                dispatch_voice_actions(acts, &ui_to_session);
+                                bridge.buddy.set_state(BuddyState::Listening, None, now);
+                            }
+                            Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
+                        }
                     }
-                    Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
-                },
+                }
                 PttTransition::Released => {
-                    let acts = voice.on_ptt_release();
-                    dispatch_voice_actions(acts, &ui_to_session);
-                    bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                    if voice.capture.is_running() {
+                        let acts = voice.on_ptt_release();
+                        dispatch_voice_actions(acts, &ui_to_session);
+                        bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                    }
                 }
                 PttTransition::Unchanged => {}
             }
@@ -1598,6 +1716,14 @@ mod gui {
                                 let acts = voice.on_ptt_release();
                                 dispatch_voice_actions(acts, &ui_to_session);
                                 bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                            } else if !matches!(session_status, SessionStatus::Connected) {
+                                bridge.last_answer = Some(format!(
+                                    "Brain not connected yet — wait for Ready ({})",
+                                    session_status_brief(&session_status)
+                                ));
+                                bridge
+                                    .buddy
+                                    .set_state(BuddyState::Paused, Some("Waiting for brain".into()), now);
                             } else {
                                 match voice.on_ptt_press() {
                                     Ok(acts) => {
@@ -1626,7 +1752,13 @@ mod gui {
                                 popover.hide();
                             } else {
                                 let anchor = tray.anchor_rect_dips(popover.dpi());
-                                let pop_state = build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                                let pop_state = build_popover_state(
+                                    &session_status,
+                                    None,
+                                    &bridge,
+                                    &popover_ask_text,
+                                    voice.capture.is_running(),
+                                );
                                 let _ = popover.render(&ctx, anchor, &pop_state, theme);
                                 popover.show();
                             }
@@ -1648,7 +1780,13 @@ mod gui {
                             popover.hide();
                         } else {
                             let anchor = tray.anchor_rect_dips(popover.dpi());
-                            let pop_state = build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                            let pop_state = build_popover_state(
+                                &session_status,
+                                None,
+                                &bridge,
+                                &popover_ask_text,
+                                voice.capture.is_running(),
+                            );
                             let _ = popover.render(&ctx, anchor, &pop_state, theme);
                             popover.show();
                         }
@@ -1666,8 +1804,13 @@ mod gui {
                                         popover.hide();
                                     } else {
                                         let anchor = tray.anchor_rect_dips(popover.dpi());
-                                        let pop_state =
-                                            build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                                        let pop_state = build_popover_state(
+                                            &session_status,
+                                            None,
+                                            &bridge,
+                                            &popover_ask_text,
+                                            voice.capture.is_running(),
+                                        );
                                         let _ = popover.render(&ctx, anchor, &pop_state, theme);
                                         popover.show();
                                     }
@@ -1769,6 +1912,14 @@ mod gui {
                                 let acts = voice.on_ptt_release();
                                 dispatch_voice_actions(acts, &ui_to_session);
                                 bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                            } else if !matches!(session_status, SessionStatus::Connected) {
+                                bridge.last_answer = Some(format!(
+                                    "Brain not connected yet — wait for Ready ({})",
+                                    session_status_brief(&session_status)
+                                ));
+                                bridge
+                                    .buddy
+                                    .set_state(BuddyState::Paused, Some("Waiting for brain".into()), now);
                             } else {
                                 match voice.on_ptt_press() {
                                     Ok(acts) => {
@@ -1974,22 +2125,75 @@ mod gui {
                                     bridge.settings.tts_enabled = !bridge.settings.tts_enabled;
                                     sync_tts_choice(&mut voice, &bridge.settings);
                                     save_settings(&bridge.settings);
+                                    send_session_config(&bridge.settings, ask_before_acting, false, &ui_to_session);
                                 } else if pane.voice_tts_engine_segments[0].contains(x, y) {
                                     bridge.settings.tts_enabled = false;
                                     sync_tts_choice(&mut voice, &bridge.settings);
                                     save_settings(&bridge.settings);
+                                    send_session_config(&bridge.settings, ask_before_acting, false, &ui_to_session);
                                 } else if pane.voice_tts_engine_segments[1].contains(x, y) {
                                     bridge.settings.tts_enabled = true;
                                     bridge.settings.tts_engine = TtsEngine::WindowsSpeech;
                                     sync_tts_choice(&mut voice, &bridge.settings);
                                     save_settings(&bridge.settings);
+                                    send_session_config(&bridge.settings, ask_before_acting, false, &ui_to_session);
                                 } else if pane.voice_tts_engine_segments[2].contains(x, y) {
                                     bridge.settings.tts_enabled = true;
                                     bridge.settings.tts_engine = TtsEngine::OpenAi;
                                     sync_tts_choice(&mut voice, &bridge.settings);
                                     save_settings(&bridge.settings);
+                                    send_session_config(&bridge.settings, ask_before_acting, false, &ui_to_session);
                                 } else if pane.voice_test_reply_btn.contains(x, y) {
-                                    let _ = voice.on_say("Freefall voice is ready on Windows.");
+                                    if !tts_testing {
+                                        tts_testing = true;
+                                        let mut pb = playback_for_ui.clone();
+                                        let exe = std::env::current_exe().unwrap_or_default();
+                                        let engine = bridge.settings.tts_engine;
+                                        let tts_model = bridge.settings.tts_model.clone();
+                                        let tx = tts_test_tx.clone();
+                                        tts_test_status = if engine == TtsEngine::OpenAi {
+                                            "Synthesizing OpenAI voice…".to_string()
+                                        } else {
+                                            "Synthesizing Windows Speech…".to_string()
+                                        };
+                                        thread::spawn(move || {
+                                            let res = if engine == TtsEngine::OpenAi {
+                                                match synthesize_openai_tts_pcm16(
+                                                    &exe,
+                                                    "Hi, I'm Freefall. OpenAI voice is ready on Windows.",
+                                                    &tts_model,
+                                                    "coral",
+                                                ) {
+                                                    Ok(pcm16) => {
+                                                        let dur = pcm16_duration_secs(&pcm16);
+                                                        pb.stop();
+                                                        pb.play_pcm16(&pcm16)
+                                                            .map(|()| format!("Played OpenAI voice ({dur:.1}s)"))
+                                                            .map_err(|e| format!("TTS error: {e}"))
+                                                    }
+                                                    Err(e) => Err(if e.starts_with("No OPENAI_API_KEY") {
+                                                        e
+                                                    } else {
+                                                        format!("TTS error: {e}")
+                                                    }),
+                                                }
+                                            } else {
+                                                match synthesize_winrt_tts_pcm16(
+                                                    "Hi, I'm Freefall. Windows Speech is ready.",
+                                                ) {
+                                                    Ok(pcm16) => {
+                                                        let dur = pcm16_duration_secs(&pcm16);
+                                                        pb.stop();
+                                                        pb.play_pcm16(&pcm16)
+                                                            .map(|()| format!("Played Windows Speech ({dur:.1}s)"))
+                                                            .map_err(|e| format!("TTS error: {e}"))
+                                                    }
+                                                    Err(e) => Err(format!("TTS error: {e}")),
+                                                }
+                                            };
+                                            let _ = tx.send(res);
+                                        });
+                                    }
                                 } else if pane.voice_stt_engine_segments[0].contains(x, y) {
                                     bridge.settings.stt_engine = SttEngine::Cloud;
                                     bridge.settings.stt_model = "gpt-4o-mini-transcribe".to_string();
@@ -2072,6 +2276,7 @@ mod gui {
                                             &mut provider_key_saved,
                                             &bridge.settings,
                                             ask_before_acting,
+                                            &mut voice,
                                             &ui_to_session,
                                         );
                                     }
@@ -2214,6 +2419,7 @@ mod gui {
                                         &mut provider_key_saved,
                                         &bridge.settings,
                                         ask_before_acting,
+                                        &mut voice,
                                         &ui_to_session,
                                     );
                                 }
@@ -2346,6 +2552,7 @@ mod gui {
                                 &mut provider_key_saved,
                                 &bridge.settings,
                                 ask_before_acting,
+                                &mut voice,
                                 &ui_to_session,
                             );
                         } else if onboarding_hits.disclosure_checkbox.contains(x, y) {
@@ -2380,6 +2587,7 @@ mod gui {
                                     &mut provider_key_saved,
                                     &bridge.settings,
                                     ask_before_acting,
+                                    &mut voice,
                                     &ui_to_session,
                                 );
                             }
@@ -2415,6 +2623,7 @@ mod gui {
                                 &mut provider_key_saved,
                                 &bridge.settings,
                                 ask_before_acting,
+                                &mut voice,
                                 &ui_to_session,
                             );
                         }
@@ -2570,8 +2779,13 @@ mod gui {
             }
 
             if popover.is_visible() {
-                let pop_state =
-                    build_popover_state(&session_status, frame.label_text.as_deref(), &bridge, &popover_ask_text);
+                let pop_state = build_popover_state(
+                    &session_status,
+                    frame.label_text.as_deref(),
+                    &bridge,
+                    &popover_ask_text,
+                    voice.capture.is_running(),
+                );
                 let anchor = tray.anchor_rect_dips(popover.dpi());
                 let _ = popover.render(&ctx, anchor, &pop_state, theme);
             }
@@ -2588,6 +2802,7 @@ mod gui {
                     mic_check_counter: mic_state.check_counter,
                     mic_devices: mic_state.devices.clone(),
                     selected_mic_name: mic_state.selected_name.clone(),
+                    tts_test_status: tts_test_status.clone(),
                     hotkey_status: hotkey_status.clone(),
                     running_apps: running_apps.clone(),
                     update_status: update_status.clone(),

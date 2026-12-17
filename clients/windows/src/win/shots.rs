@@ -633,6 +633,7 @@ fn render_settings_voice_shot(
         mic_check_counter: 1,
         mic_devices: vec!["USB Studio Microphone".to_string()],
         selected_mic_name: "USB Studio Microphone".to_string(),
+        tts_test_status: "Played OpenAI voice (2.3s) — gpt-4o-mini-tts".to_string(),
         ..Default::default()
     };
     let scale = (dpi / BASE_DPI).max(1.0);

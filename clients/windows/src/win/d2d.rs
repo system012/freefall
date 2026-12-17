@@ -2368,7 +2368,7 @@ impl Default for OnboardingVisualState {
         Self {
             step: OnboardingStep::Agent,
             provider_name: "OpenAI".to_string(),
-            model_name: "gpt-6-luna".to_string(),
+            model_name: "gpt-4o".to_string(),
             data_recipient: "OpenAI".to_string(),
             provider_key_target: "Freefall:OPENAI_API_KEY".to_string(),
             has_saved_key: true,
@@ -2879,6 +2879,7 @@ pub struct SettingsVisualState {
     pub mic_check_counter: u32,
     pub mic_devices: Vec<String>,
     pub selected_mic_name: String,
+    pub tts_test_status: String,
     pub hotkey_status: String,
     pub running_apps: Vec<String>,
     pub update_status: String,
@@ -2904,6 +2905,7 @@ impl Default for SettingsVisualState {
             mic_check_counter: 0,
             mic_devices: Vec::new(),
             selected_mic_name: String::new(),
+            tts_test_status: "Verify audio playback on default output device".to_string(),
             hotkey_status: "All global shortcuts clear — no conflicts detected".to_string(),
             running_apps: vec![
                 "Code.exe".to_string(),
@@ -3587,13 +3589,25 @@ fn draw_settings_voice(
         None,
         palette,
     )?;
+    let tts_status_color = if state.tts_test_status.starts_with("Played") {
+        palette.landed_text
+    } else if state.tts_test_status.starts_with("TTS error") || state.tts_test_status.starts_with("No OPENAI_API_KEY") {
+        palette.hold
+    } else {
+        palette.ink2
+    };
     draw_text(
         rt,
         dwrite,
-        "Verify audio playback on default output device",
-        Rect::new(c1.x + 14.0, geom.voice_test_reply_btn.y, 280.0, 26.0),
+        &state.tts_test_status,
+        Rect::new(
+            c1.x + 14.0,
+            geom.voice_test_reply_btn.y,
+            (geom.voice_test_reply_btn.x - (c1.x + 22.0)).max(200.0),
+            26.0,
+        ),
         Typography::CAPTION,
-        palette.ink2,
+        tts_status_color,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,

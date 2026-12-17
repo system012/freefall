@@ -91,6 +91,7 @@ fn test_hidpi_dialog_client_rect_and_click_hit_testing() {
     let s_hits = SettingsHitAreas::compute();
     let pane = &s_hits.pane;
     for (name, rect) in [
+        ("voice_test_reply_btn", pane.voice_test_reply_btn),
         ("voice_refresh_mic_btn", pane.voice_refresh_mic_btn),
         ("voice_allow_mic_btn", pane.voice_allow_mic_btn),
         ("voice_test_mic_btn", pane.voice_test_mic_btn),

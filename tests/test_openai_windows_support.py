@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import struct
+import subprocess
+import sys
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
@@ -187,6 +190,13 @@ class TestOpenAISTT:
                 "language": "it",
             }
             assert missing_key(stt) is False
+
+        local_stt = make_stt("whisper-local", cfg)
+        assert local_stt.name.startswith("whisper-local:")
+
+        # Regression guard: Windows settings previously passed raw "cloud", which make_stt rejects.
+        with pytest.raises(ValueError, match="unknown STT"):
+            make_stt("cloud", cfg)
 
     def test_missing_key_and_scrubbed_http_error(self, monkeypatch):
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -480,6 +490,32 @@ class TestOpenAITTS:
             await session.close()
 
         asyncio.run(run())
+
+    def test_tts_cli_fake_outputs_pcm_and_missing_key_exits_cleanly(self):
+        env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
+
+        ok = subprocess.run(
+            [sys.executable, "-m", "freefall.audio.tts", "--spec", "fake:ok", "--text", "hello"],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr.decode("utf-8", errors="replace")
+        assert len(ok.stdout) > 0
+        assert len(ok.stdout) % 2 == 0
+
+        missing = subprocess.run(
+            [sys.executable, "-m", "freefall.audio.tts", "--spec", "openai:gpt-4o-mini-tts", "--text", "hello"],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert missing.returncode == 1
+        assert missing.stdout == b""
+        err = missing.stderr.decode("utf-8", errors="replace").strip()
+        assert "OPENAI_API_KEY" in err
+        assert "\n" not in err
+        assert FAKE_KEY not in err
 
 
 # ---------------------------------------------------------------------------

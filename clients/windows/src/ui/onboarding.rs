@@ -365,7 +365,7 @@ impl ProviderId {
             Self::OpenAi => ProviderPreset {
                 id: self,
                 display_name: "OpenAI",
-                default_model: "gpt-6-luna",
+                default_model: "gpt-4o",
                 default_stt_model: "gpt-4o-mini-transcribe",
                 default_tts_model: "gpt-4o-mini-tts",
                 data_recipient: "OpenAI",
@@ -425,7 +425,7 @@ impl ProviderId {
             Self::ChatGptPlan => ProviderPreset {
                 id: self,
                 display_name: "ChatGPT plan",
-                default_model: "gpt-6-luna",
+                default_model: "default",
                 default_stt_model: "gpt-4o-mini-transcribe",
                 default_tts_model: "gpt-4o-mini-tts",
                 data_recipient: "OpenAI (ChatGPT)",

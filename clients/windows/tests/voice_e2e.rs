@@ -8,7 +8,8 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,8 @@ use freefall_client_core::protocol::BrainEvent;
 use freefall_client_core::session::{ClientEvent, ClientObserver};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
+use freefall_windows::brain;
+use freefall_windows::ui::app_state::{AppSettings, format_brain_launch_options};
 use freefall_windows::voice::{
     AudioCaptureBackend, AudioFormat, AudioPlaybackBackend, CHUNK_BYTES, FakeCaptureBackend, FakeLocalTtsBackend,
     FakePlaybackBackend, HotkeySet, LevelSmoother, LocalTtsBackend, Modifiers, PttHoldState, PttTransition,
@@ -352,4 +355,40 @@ fn real_brain_audio_in_and_voice_out_round_trip() {
     // Immediate interruption stops playback.
     playback.borrow_mut().stop();
     assert!(!playback.borrow().is_playing());
+}
+
+#[test]
+fn brain_command_with_options_forwards_all_voice_and_model_flags() {
+    let settings = AppSettings::default();
+    let opts = format_brain_launch_options(&settings);
+    let addr: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+    let cmd = brain::command_with_options(Path::new("python.exe"), addr, &opts);
+
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(
+        args,
+        [
+            "-I",
+            "-B",
+            "-m",
+            "freefall.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8765",
+            "--provider",
+            "openai:gpt-4o",
+            "--decider",
+            "local",
+            "--stt",
+            "openai:gpt-4o-mini-transcribe",
+        ]
+    );
+    let envs: Vec<_> = cmd.get_envs().collect();
+    assert!(envs.contains(&(
+        "FREEFALL_LIVE_PROVIDER".as_ref(),
+        Some("openai-realtime:gpt-4o-realtime-preview".as_ref())
+    )));
+    assert!(envs.contains(&("FREEFALL_TTS".as_ref(), Some("openai:gpt-4o-mini-tts".as_ref()))));
 }

@@ -6,6 +6,9 @@
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,6 +32,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w};
 
+use crate::cred::{CredStore, WinCredStore};
 use crate::voice::{
     self, AudioCaptureBackend, AudioDeviceInfo, AudioFormat, AudioPlaybackBackend, LocalTtsBackend, MicAccessStatus,
     MicPrivacyPolicy, MicProbeReport, MicTestResult, SampleFormat,
@@ -47,6 +51,8 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
 /// 100 ms buffer in 100-nanosecond REFERENCE_TIME units.
 const BUFFER_DURATION_HNS: i64 = 1_000_000;
+/// Win32 process creation flag to hide the console window for child helpers.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const CONSENT_STORE_MIC_HKLM: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
@@ -765,16 +771,19 @@ impl WasapiPlayback {
     }
 
     fn ensure_worker(&self) -> Result<(), String> {
-        let mut guard = self.worker.lock().map_err(|_| "WASAPI playback lock poisoned")?;
-        if guard.is_some() {
+        let mut guard = self.worker.lock().map_err(|_| "Audio playback lock poisoned")?;
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
+        }
+        if let Some(finished) = guard.take() {
+            let _ = finished.join();
         }
         let shared = Arc::clone(&self.shared);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let handle = thread::Builder::new()
             .name("freefall-wasapi-playback".into())
             .spawn(move || playback_thread(shared, ready_tx))
-            .map_err(|e| format!("WASAPI playback thread: {e}"))?;
+            .map_err(|e| format!("Audio playback thread failed to start: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {
@@ -787,10 +796,72 @@ impl WasapiPlayback {
             }
             Err(_) => {
                 let _ = handle.join();
-                Err("WASAPI playback thread timed out starting".into())
+                Err("Audio playback device timed out starting. Check Windows Sound settings.".into())
             }
         }
     }
+}
+
+fn open_render_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice, String> {
+    // SAFETY: COM calls on a valid IMMDeviceEnumerator; fall back from eConsole to eCommunications.
+    unsafe {
+        enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eCommunications))
+            .map_err(|e| format!("No audio playback device found ({e}). Check Windows Sound settings."))
+    }
+}
+
+/// Activate and initialize a WASAPI render `IAudioClient` in shared mode.
+/// If the device's native mix format is unsupported or fails `Initialize`, retries with
+/// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`
+/// requesting 24 kHz mono 16-bit PCM directly.
+unsafe fn activate_and_init_render_client(device: &IMMDevice) -> Result<(IAudioClient, AudioFormat), String> {
+    // SAFETY: caller ensures COM is initialized on the current thread.
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("Failed to activate audio playback device ({e})"))?;
+
+    if let Ok(mix_ptr) = unsafe { client.GetMixFormat() } {
+        let parsed = unsafe { parse_mix_format(mix_ptr) };
+        if let Ok(fmt) = parsed {
+            let init_res =
+                unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None) };
+            unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+            if init_res.is_ok() {
+                return Ok((client, fmt));
+            }
+        } else {
+            unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+        }
+    }
+    drop(client);
+
+    // Retry with WASAPI automatic PCM format conversion from 24 kHz mono PCM16LE.
+    let fallback_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("Failed to activate audio playback device ({e})"))?;
+    let fallback_wf = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: voice::CHANNELS,
+        nSamplesPerSec: voice::SAMPLE_RATE,
+        nAvgBytesPerSec: voice::SAMPLE_RATE * (voice::CHANNELS as u32) * 2,
+        nBlockAlign: voice::CHANNELS * 2,
+        wBitsPerSample: voice::BITS_PER_SAMPLE,
+        cbSize: 0,
+    };
+    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    unsafe {
+        fallback_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            BUFFER_DURATION_HNS,
+            0,
+            &fallback_wf,
+            None,
+        )
+    }
+    .map_err(|e| format!("Audio playback device failed to initialize ({e}). Check Windows Sound settings."))?;
+
+    Ok((fallback_client, AudioFormat::PROTOCOL_PCM16))
 }
 
 fn playback_thread(shared: Arc<(Mutex<PlaybackQueue>, Condvar)>, ready_tx: mpsc::Sender<Result<(), String>>) {
@@ -799,28 +870,18 @@ fn playback_thread(shared: Arc<(Mutex<PlaybackQueue>, Condvar)>, ready_tx: mpsc:
         // SAFETY: COM/WASAPI render initialization on dedicated playback thread.
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("WASAPI enumerator: {e}"))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("WASAPI default render device: {e}"))?;
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("WASAPI Activate render: {e}"))?;
-            let mix_ptr = client
-                .GetMixFormat()
-                .map_err(|e| format!("WASAPI render GetMixFormat: {e}"))?;
-            let fmt = parse_mix_format(mix_ptr);
-            let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None);
-            CoTaskMemFree(Some(mix_ptr as *const _));
-            let fmt = fmt?;
-            init_res.map_err(|e| format!("WASAPI render Initialize: {e}"))?;
+                .map_err(|e| format!("Windows audio system unavailable ({e})"))?;
+            let device = open_render_device(&enumerator)?;
+            let (client, fmt) = activate_and_init_render_client(&device)?;
             let buffer_frames = client
                 .GetBufferSize()
-                .map_err(|e| format!("WASAPI GetBufferSize: {e}"))?;
+                .map_err(|e| format!("Audio playback buffer unavailable ({e})"))?;
             let render: IAudioRenderClient = client
                 .GetService()
-                .map_err(|e| format!("WASAPI GetService render: {e}"))?;
-            client.Start().map_err(|e| format!("WASAPI render Start: {e}"))?;
+                .map_err(|e| format!("Audio playback render service unavailable ({e})"))?;
+            client
+                .Start()
+                .map_err(|e| format!("Audio playback failed to start ({e}). Check Windows Sound settings."))?;
             Ok((client, render, fmt, buffer_frames))
         }
     })();
@@ -1148,4 +1209,123 @@ fn synthesize_winrt_wav(text: &str) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&buf);
     }
     Ok(out)
+}
+
+// ------------------------------------------------------------------ Synchronous TTS Helpers
+
+/// Synthesize `text` using the local Windows WinRT `SpeechSynthesizer` and return
+/// 24 kHz mono PCM16LE audio bytes. Blocking; intended for background UI worker threads.
+pub fn synthesize_winrt_tts_pcm16(text: &str) -> Result<Vec<u8>, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Cannot synthesize empty text".into());
+    }
+    let _com = ComGuard::init();
+    let wav = synthesize_winrt_wav(clean)?;
+    let pcm16 = voice::parse_wav_to_24k_mono_pcm16(&wav)?;
+    if pcm16.len() < 2 {
+        return Err("Windows Speech returned empty audio".into());
+    }
+    Ok(pcm16)
+}
+
+/// Synthesize `text` via `python -m freefall.audio.tts` (OpenAI TTS) and return
+/// 24 kHz mono PCM16LE audio bytes. Blocking; intended for background UI worker threads.
+pub fn synthesize_openai_tts_pcm16(
+    exe: &Path,
+    text: &str,
+    tts_model: &str,
+    voice_name: &str,
+) -> Result<Vec<u8>, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Cannot synthesize empty text".into());
+    }
+
+    let api_key = WinCredStore
+        .get("OPENAI_API_KEY")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| "No OPENAI_API_KEY saved — add it in Settings > Models".to_string())?;
+
+    let (python, isolated) = match crate::brain::bundled_python(exe) {
+        Some(path) => (path, true),
+        None => (PathBuf::from("python"), false),
+    };
+
+    let model_trimmed = tts_model.trim();
+    let spec = if model_trimmed.is_empty() {
+        "openai:gpt-4o-mini-tts".to_string()
+    } else if model_trimmed.contains(':') {
+        model_trimmed.to_string()
+    } else {
+        format!("openai:{model_trimmed}")
+    };
+
+    let voice = voice_name.trim();
+    let voice = if voice.is_empty() { "alloy" } else { voice };
+
+    let mut cmd = Command::new(&python);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if isolated {
+        cmd.args(["-I", "-B"]);
+    }
+    cmd.args([
+        "-m",
+        "freefall.audio.tts",
+        "--text",
+        clean,
+        "--spec",
+        &spec,
+        "--voice",
+        voice,
+    ])
+    .env("OPENAI_API_KEY", &api_key)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to start OpenAI TTS helper: {e}"))?;
+
+    if !output.status.success() {
+        let detail = scrub_tts_stderr(&output.stderr, &api_key);
+        if detail.is_empty() {
+            return Err(format!("OpenAI TTS failed ({})", output.status));
+        }
+        return Err(detail);
+    }
+
+    if output.stdout.len() < 2 {
+        return Err("OpenAI TTS returned empty audio".into());
+    }
+
+    let mut pcm16 = output.stdout;
+    let even = pcm16.len() - (pcm16.len() % 2);
+    pcm16.truncate(even);
+    Ok(pcm16)
+}
+
+/// Duration in seconds of 24 kHz mono PCM16LE audio bytes.
+pub fn pcm16_duration_secs(pcm16: &[u8]) -> f32 {
+    pcm16.len() as f32 / (voice::SAMPLE_RATE as f32 * 2.0)
+}
+
+fn scrub_tts_stderr(stderr: &[u8], secret: &str) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let scrubbed = if secret.is_empty() {
+        raw.into_owned()
+    } else {
+        raw.replace(secret, "[redacted]")
+    };
+    scrubbed.trim().to_string()
 }

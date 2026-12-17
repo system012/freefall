@@ -32,12 +32,16 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
     python.is_file().then_some(python)
 }
 
-/// Optional CLI arguments forwarded when launching the bundled brain.
+/// Optional CLI arguments and environment overrides forwarded when launching
+/// the bundled brain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrainLaunchOptions {
     pub provider: Option<String>,
+    pub decider: Option<String>,
     pub stt: Option<String>,
     pub stt_language: Option<String>,
+    pub live_provider: Option<String>,
+    pub tts: Option<String>,
 }
 
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
@@ -45,8 +49,9 @@ pub fn command(python: &Path, addr: SocketAddr) -> Command {
     command_with_options(python, addr, &BrainLaunchOptions::default())
 }
 
-/// [`command`] with optional `--provider`, `--stt`, and `--stt-language` flags
-/// appended when present and non-empty.
+/// [`command`] with optional `--provider`, `--decider`, `--stt`, and
+/// `--stt-language` flags plus `FREEFALL_LIVE_PROVIDER` and `FREEFALL_TTS`
+/// environment variables applied when present and non-empty.
 pub fn command_with_options(python: &Path, addr: SocketAddr, opts: &BrainLaunchOptions) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
@@ -58,17 +63,32 @@ pub fn command_with_options(python: &Path, addr: SocketAddr, opts: &BrainLaunchO
     if let Some(provider) = opts.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--provider").arg(provider);
     }
+    if let Some(decider) = opts.decider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--decider").arg(decider);
+    }
     if let Some(stt) = opts.stt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--stt").arg(stt);
     }
     if let Some(lang) = opts.stt_language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--stt-language").arg(lang);
     }
+    if let Some(live) = opts.live_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("FREEFALL_LIVE_PROVIDER", live);
+    }
+    if let Some(tts) = opts.tts.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("FREEFALL_TTS", tts);
+    }
     // The brain exits when its stdin closes: when this client exits,
     // even if it crashes, so no brain outlives the run.
     cmd.env("FREEFALL_EXIT_WITH_APP", "1")
         // A brain given an owner token serves only the app holding it.
         .env_remove("FREEFALL_OWNER_TOKEN");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -103,6 +123,23 @@ pub fn command_with_creds_and_options(
 /// Whether something accepts connections at `addr`.
 pub fn listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// Polls until nothing listens on `addr`, up to `wait`.
+///
+/// Returns `true` once the port stops accepting connections before the deadline,
+/// or `false` if something is still listening when `wait` elapses.
+pub fn wait_until_stopped(addr: SocketAddr, wait: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if !listening(addr) {
+            return true;
+        }
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A brain this client started. Dropping it stops the brain.
@@ -322,8 +359,11 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
         let opts = BrainLaunchOptions {
             provider: Some("anthropic:claude-sonnet-4-5".into()),
+            decider: Some(" local ".into()),
             stt: Some("parakeet:v3".into()),
             stt_language: Some("  en  ".into()),
+            live_provider: Some("openai-realtime:gpt-4o-realtime-preview".into()),
+            tts: Some("openai:gpt-4o-mini-tts".into()),
         };
         let cmd = command_with_creds_and_options(Path::new("python.exe"), addr, &store, &|_| false, &opts);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -341,6 +381,8 @@ mod tests {
                 "8799",
                 "--provider",
                 "anthropic:claude-sonnet-4-5",
+                "--decider",
+                "local",
                 "--stt",
                 "parakeet:v3",
                 "--stt-language",
@@ -349,12 +391,20 @@ mod tests {
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("ANTHROPIC_API_KEY".as_ref(), Some("sk-ant-test".as_ref()))));
+        assert!(envs.contains(&(
+            "FREEFALL_LIVE_PROVIDER".as_ref(),
+            Some("openai-realtime:gpt-4o-realtime-preview".as_ref())
+        )));
+        assert!(envs.contains(&("FREEFALL_TTS".as_ref(), Some("openai:gpt-4o-mini-tts".as_ref()))));
 
         // Blank / whitespace-only options must be omitted.
         let blank = BrainLaunchOptions {
             provider: Some("   ".into()),
+            decider: Some("".into()),
             stt: Some("".into()),
             stt_language: None,
+            live_provider: Some("  ".into()),
+            tts: Some("".into()),
         };
         let cmd_blank = command_with_options(Path::new("python.exe"), addr, &blank);
         let blank_args: Vec<_> = cmd_blank.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -372,6 +422,27 @@ mod tests {
                 "8799"
             ]
         );
+        let blank_envs: Vec<_> = cmd_blank.get_envs().collect();
+        assert!(
+            !blank_envs
+                .iter()
+                .any(|(k, _)| *k == std::ffi::OsStr::new("FREEFALL_LIVE_PROVIDER"))
+        );
+        assert!(
+            !blank_envs
+                .iter()
+                .any(|(k, _)| *k == std::ffi::OsStr::new("FREEFALL_TTS"))
+        );
+    }
+
+    #[test]
+    fn wait_until_stopped_observes_port_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(listening(addr));
+        assert!(!wait_until_stopped(addr, Duration::from_millis(80)));
+        drop(listener);
+        assert!(wait_until_stopped(addr, Duration::from_secs(2)));
     }
 
     #[test]

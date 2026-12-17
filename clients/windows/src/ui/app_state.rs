@@ -96,8 +96,9 @@ pub enum CaptureScopeSetting {
 }
 
 /// Current persisted settings schema version.
-/// Version 1 migrates legacy `follow_cursor: true` installs to `false` once.
-pub const SETTINGS_VERSION: u32 = 1;
+/// - Version 1 migrates legacy `follow_cursor: true` installs to `false` once.
+/// - Version 2 migrates legacy `"gpt-6-luna"` defaults to `"gpt-4o"` (OpenAI) or `"default"` (ChatGPT plan).
+pub const SETTINGS_VERSION: u32 = 2;
 
 /// DPI scale factor relative to Windows 96 DPI baseline (`>= 1.0`).
 pub fn dpi_scale(dpi: f32) -> f32 {
@@ -281,13 +282,6 @@ impl AppSettings {
         if let Some(b) = v.get("follow_cursor").and_then(Value::as_bool) {
             s.follow_cursor = b;
         }
-        // One-time migration from pre-v1 installs: disable idle cursor-following by default.
-        if loaded_version < 1 {
-            s.follow_cursor = false;
-            s.settings_version = SETTINGS_VERSION;
-        } else {
-            s.settings_version = loaded_version;
-        }
         if let Some(b) = v.get("draw_enabled").and_then(Value::as_bool) {
             s.draw_enabled = b;
         }
@@ -373,7 +367,83 @@ impl AppSettings {
         if let Some(b) = v.get("remember_tasks").and_then(Value::as_bool) {
             s.remember_tasks = b;
         }
+
+        // One-time migration from pre-v1 installs: disable idle cursor-following by default.
+        if loaded_version < 1 {
+            s.follow_cursor = false;
+        }
+        // One-time migration from pre-v2 installs: upgrade legacy fictional "gpt-6-luna" defaults.
+        if loaded_version < 2 {
+            if s.provider == ProviderId::OpenAi && s.model == "gpt-6-luna" {
+                s.model = "gpt-4o".to_string();
+            } else if s.provider == ProviderId::ChatGptPlan && s.model == "gpt-6-luna" {
+                s.model = "default".to_string();
+            }
+        }
+        s.settings_version = loaded_version.max(SETTINGS_VERSION);
+
+        if s.stt_model.trim().is_empty() {
+            s.stt_model = "gpt-4o-mini-transcribe".to_string();
+        }
+        if s.tts_model.trim().is_empty() {
+            s.tts_model = "gpt-4o-mini-tts".to_string();
+        }
         Ok(s)
+    }
+}
+
+/// Converts persisted Windows [`AppSettings`] into valid [`crate::brain::BrainLaunchOptions`]
+/// matching `src/freefall/cli.py`, `src/freefall/audio/stt.py`, and `src/freefall/audio/tts.py`.
+pub fn format_brain_launch_options(settings: &AppSettings) -> crate::brain::BrainLaunchOptions {
+    let raw_model = settings.model.trim();
+    let model = if raw_model.is_empty() {
+        settings.provider.preset().default_model
+    } else {
+        raw_model
+    };
+    let provider = match settings.provider {
+        ProviderId::OpenAi => format!("openai:{model}"),
+        ProviderId::Anthropic => format!("anthropic:{model}"),
+        ProviderId::Gemini => format!("gemini:{model}"),
+        ProviderId::OpenRouter => format!("openrouter:{model}"),
+        ProviderId::DeepSeek => format!("deepseek:{model}"),
+        ProviderId::Ollama => format!("ollama:{model}"),
+        ProviderId::ChatGptPlan => format!("chatgpt:{model}"),
+        ProviderId::Demo => "fake:demo".to_string(),
+    };
+    let stt = match settings.stt_engine {
+        SttEngine::LocalWhisper => Some("whisper-local".to_string()),
+        SttEngine::Cloud => {
+            let sm = settings.stt_model.trim();
+            if sm.contains(':') {
+                Some(sm.to_string())
+            } else if sm.is_empty() {
+                Some("openai:gpt-4o-mini-transcribe".to_string())
+            } else {
+                Some(format!("openai:{sm}"))
+            }
+        }
+    };
+    let live_provider = match settings.provider {
+        ProviderId::Gemini => Some("gemini-live:gemini-2.0-flash-exp".to_string()),
+        ProviderId::OpenAi | ProviderId::ChatGptPlan => Some("openai-realtime:gpt-4o-realtime-preview".to_string()),
+        _ => Some("openai-realtime:gpt-4o-realtime-preview".to_string()),
+    };
+    let tm = settings.tts_model.trim();
+    let tts = Some(if tm.contains(':') {
+        tm.to_string()
+    } else if tm.is_empty() {
+        "openai:gpt-4o-mini-tts".to_string()
+    } else {
+        format!("openai:{tm}")
+    });
+    crate::brain::BrainLaunchOptions {
+        provider: Some(provider),
+        decider: Some("local".to_string()),
+        stt,
+        stt_language: None,
+        live_provider,
+        tts,
     }
 }
 
