@@ -24,8 +24,9 @@ use freefall_windows::ui::app_state::{AppSettings, format_brain_launch_options};
 use freefall_windows::voice::{
     AudioCaptureBackend, AudioFormat, AudioPlaybackBackend, CHUNK_BYTES, FakeCaptureBackend, FakeLocalTtsBackend,
     FakePlaybackBackend, HotkeySet, LevelSmoother, LocalTtsBackend, Modifiers, PttHoldState, PttTransition,
-    SAMPLE_RATE, SampleFormat, TtsEngineChoice, VoiceAction, VoiceController, VoiceInputMode, VoiceState,
-    convert_from_24k_mono_pcm16, convert_to_24k_mono_pcm16, parse_hotkey, rms_level,
+    SAMPLE_RATE, SampleFormat, StreamResampler, TtsEngineChoice, VoiceAction, VoiceController, VoiceInputMode,
+    VoiceState, convert_from_24k_mono_pcm16, convert_to_24k_mono_pcm16, parse_hotkey, parse_wav_to_24k_mono_pcm16,
+    pcm16le_to_f32, resample_linear, rms_level,
 };
 
 fn synth_stereo_f32_sine(sample_rate: u32, duration_ms: u32, freq_hz: f32, amp: f32) -> Vec<u8> {
@@ -389,4 +390,226 @@ fn brain_command_with_options_forwards_all_voice_and_model_flags() {
         Some("openai-realtime:gpt-realtime-2.1".as_ref())
     )));
     assert!(envs.contains(&("FREEFALL_TTS".as_ref(), Some("openai:gpt-4o-mini-tts".as_ref()))));
+}
+
+fn encode_wasapi_hardware_stream(
+    mono_24k: &[f32],
+    fmt: AudioFormat,
+    antiphase: bool,
+    sparse_channel: Option<usize>,
+) -> Vec<u8> {
+    let mono = resample_linear(mono_24k, SAMPLE_RATE, fmt.sample_rate);
+    let ch = fmt.channels as usize;
+    let mut out = Vec::with_capacity(mono.len() * fmt.frame_bytes());
+    for &s in &mono {
+        let clamped = s.clamp(-1.0, 1.0);
+        for c in 0..ch {
+            let v = if let Some(active_ch) = sparse_channel {
+                if c == active_ch { clamped } else { 0.0 }
+            } else if antiphase && c % 2 == 1 {
+                -clamped
+            } else {
+                clamped
+            };
+            match fmt.format {
+                SampleFormat::Float32 => out.extend_from_slice(&v.to_le_bytes()),
+                SampleFormat::Int16 => {
+                    let i = (v * 32_767.0).round() as i16;
+                    out.extend_from_slice(&i.to_le_bytes());
+                }
+                SampleFormat::Int24 => {
+                    let i = (v as f64 * 8_388_607.0).round() as i32;
+                    let le = i.to_le_bytes();
+                    out.extend_from_slice(&[le[0], le[1], le[2]]);
+                }
+                SampleFormat::Int32 => {
+                    let i = (v as f64 * 2_147_483_647.0).round() as i32;
+                    out.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn real_human_speech_across_wasapi_formats_passes_brain_heard_speech() {
+    let Some((_brain, url)) = spawn_fake_brain_with_tts() else {
+        return;
+    };
+
+    // Load a REAL recorded human speech WAV fixture from tests/fixtures/voice/en_open_type.wav.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let wav_path = root
+        .join("tests")
+        .join("fixtures")
+        .join("voice")
+        .join("en_open_type.wav");
+    let wav_bytes = std::fs::read(&wav_path).expect("read en_open_type.wav fixture");
+    let ref_pcm24 = parse_wav_to_24k_mono_pcm16(&wav_bytes).expect("parse real speech wav");
+    let ref_mono = pcm16le_to_f32(&ref_pcm24);
+    assert!(
+        ref_mono.len() > 24_000,
+        "fixture should contain > 1s of real human speech"
+    );
+
+    let cases = [
+        (
+            "48kHz stereo Float32",
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Float32,
+            },
+            480usize,
+            false,
+            None,
+        ),
+        (
+            "44.1kHz stereo Float32 (448-frame WASAPI packets)",
+            AudioFormat {
+                sample_rate: 44_100,
+                channels: 2,
+                format: SampleFormat::Float32,
+            },
+            448usize,
+            false,
+            None,
+        ),
+        (
+            "48kHz 4ch sparse laptop array Int24 (ch 2 only)",
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 4,
+                format: SampleFormat::Int24,
+            },
+            480usize,
+            false,
+            Some(2),
+        ),
+        (
+            "48kHz stereo anti-phase Int32 (L=+s, R=-s)",
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int32,
+            },
+            480usize,
+            true,
+            None,
+        ),
+    ];
+
+    for (label, fmt, pkt_frames, antiphase, sparse_ch) in cases {
+        let (backends, _h) = fakes::backends(None);
+        let cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+        let transport = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        let mut client = Client::new(cfg, transport, backends);
+
+        let errors = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let errors_cb = Rc::clone(&errors);
+        struct ErrObserver(Rc<RefCell<Vec<(String, String)>>>);
+        impl ClientObserver for ErrObserver {
+            fn on_event(&mut self, event: &ClientEvent) {
+                if let ClientEvent::Error { code, message } = event {
+                    self.0.borrow_mut().push((code.clone(), message.clone()));
+                }
+            }
+        }
+        client.set_observer(Box::new(ErrObserver(errors_cb)));
+
+        client.start(Duration::from_secs(5)).unwrap();
+        client.capture_once().unwrap();
+
+        let raw_stream = encode_wasapi_hardware_stream(&ref_mono, fmt, antiphase, sparse_ch);
+        let mut resampler = StreamResampler::new(fmt.sample_rate, SAMPLE_RATE);
+        let mut vc = VoiceController::new(
+            FakeCaptureBackend::default(),
+            FakePlaybackBackend::default(),
+            FakeLocalTtsBackend::default(),
+        );
+        vc.on_ptt_press().unwrap();
+
+        let pkt_bytes = pkt_frames * fmt.frame_bytes();
+        for pkt in raw_stream.chunks(pkt_bytes) {
+            let pcm16 = resampler.process_raw(pkt, fmt);
+            if !pcm16.is_empty() {
+                vc.capture.push_chunk(pcm16);
+            }
+            for act in vc.poll_capture(0.01) {
+                if let VoiceAction::SendAudioChunk(bytes) = act {
+                    client.send_audio_chunk(&bytes).unwrap();
+                }
+            }
+        }
+        for act in vc.on_ptt_release() {
+            match act {
+                VoiceAction::SendAudioChunk(bytes) => {
+                    client.send_audio_chunk(&bytes).unwrap();
+                }
+                VoiceAction::EndAudio => client.end_audio().unwrap(),
+                _ => {}
+            }
+        }
+
+        let stats = vc.last_capture_stats().expect("capture stats recorded");
+        assert!(
+            stats.peak_dbfs > -35.0 && stats.duration_secs() > 1.0,
+            "{label}: weak/short capture stats {stats:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut task_done = false;
+        let mut last_cap = Instant::now();
+        while Instant::now() < deadline {
+            if let Some(BrainEvent::TaskUpdated(t)) = client.pump(Duration::from_millis(50)).unwrap()
+                && t.state == "done"
+            {
+                task_done = true;
+                break;
+            }
+            if !errors.borrow().is_empty() {
+                break;
+            }
+            if last_cap.elapsed() > Duration::from_millis(400) {
+                client.capture_once().unwrap();
+                last_cap = Instant::now();
+            }
+        }
+
+        assert!(
+            errors.borrow().is_empty(),
+            "{label}: brain emitted audio error instead of transcribing real speech: {:?}",
+            errors.borrow()
+        );
+        assert!(task_done, "{label}: real speech utterance did not complete task");
+    }
+
+    // Also verify quick tap with 0 bytes (leading AUDCLNT_BUFFERFLAGS_SILENT dropped) gets
+    // "audio_empty" ("No audio: hold the talk keys") rather than false "No speech heard".
+    let (backends, _h) = fakes::backends(None);
+    let cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+    let transport = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+    let mut client = Client::new(cfg, transport, backends);
+    let errors = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let errors_cb = Rc::clone(&errors);
+    struct QuickTapObserver(Rc<RefCell<Vec<(String, String)>>>);
+    impl ClientObserver for QuickTapObserver {
+        fn on_event(&mut self, event: &ClientEvent) {
+            if let ClientEvent::Error { code, message } = event {
+                self.0.borrow_mut().push((code.clone(), message.clone()));
+            }
+        }
+    }
+    client.set_observer(Box::new(QuickTapObserver(errors_cb)));
+    client.start(Duration::from_secs(5)).unwrap();
+    client.end_audio().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && errors.borrow().is_empty() {
+        let _ = client.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(
+        errors.borrow().as_slice(),
+        &[("audio_empty".to_string(), "No audio: hold the talk keys".to_string())]
+    );
 }

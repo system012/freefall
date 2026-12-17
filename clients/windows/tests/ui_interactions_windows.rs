@@ -302,3 +302,97 @@ fn test_microphone_probe_and_privacy_uri_on_windows() {
     );
     assert_eq!(WINDOWS_MIC_PRIVACY_URI, "ms-settings:privacy-microphone");
 }
+
+#[test]
+fn test_popover_idle_vs_listening_pixels_and_left_up_events() {
+    use freefall_windows::ui::layout::{POPOVER_W, PopoverContentFlags, layout_popover};
+    use freefall_windows::ui::theme::Palette;
+    use freefall_windows::win::d2d::{draw_popover, read_wic_bitmap_bgra};
+    use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+
+    win::init().expect("win::init");
+    let ctx = D2dContext::new().expect("D2dContext::new");
+    let theme = ThemeConfig::default();
+    let palette = Palette::for_config(theme);
+
+    let render_popover_bgra = |listening: bool, level: f32| -> Vec<u8> {
+        let state = PopoverVisualState {
+            status_label: if listening { "Listening".into() } else { "Ready".into() },
+            privacy_banner: Some("Sharing Full screen with OpenAI".into()),
+            ask_text: String::new(),
+            hotkey_ptt: "Ctrl+Space".into(),
+            listening,
+            audio_level: level,
+            time_secs: 0.42,
+            listening_secs: if listening { 1.4 } else { 0.0 },
+            live_on: false,
+            mode: Mode::DryRun,
+            drive_consent: false,
+            answer_text: None,
+            active_task: None,
+            recent_tasks: Vec::new(),
+        };
+        let layout = layout_popover(
+            Rect::new(0.0, 0.0, 1920.0, 1040.0),
+            Rect::new(1700.0, 1040.0, 24.0, 24.0),
+            PopoverContentFlags {
+                has_banner: true,
+                has_answer: false,
+                active_steps: 0,
+                recent_count: 0,
+            },
+        );
+        let w = POPOVER_W as u32;
+        let h = layout.window.h.ceil() as u32;
+        let (bmp, rt) = ctx.create_offscreen_target(w, h, 96.0).expect("offscreen target");
+        // SAFETY: paired BeginDraw/EndDraw on owned WIC render target.
+        unsafe {
+            rt.BeginDraw();
+            let rt_base: ID2D1RenderTarget = rt.clone().into();
+            draw_popover(&rt_base, &ctx.d2d_factory, &ctx.dwrite, &layout, &state, &palette).expect("draw_popover");
+            rt.EndDraw(None, None).expect("EndDraw");
+        }
+        read_wic_bitmap_bgra(&bmp).expect("read_wic_bitmap_bgra")
+    };
+
+    let idle_px = render_popover_bgra(false, 0.0);
+    let listening_px = render_popover_bgra(true, 0.58);
+    assert_eq!(idle_px.len(), listening_px.len());
+    let changed_pixels = idle_px
+        .chunks_exact(4)
+        .zip(listening_px.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_pixels > 400,
+        "Popover idle vs listening must visibly change mic button, waveform, meter, and status pill (changed_pixels={changed_pixels})"
+    );
+
+    // Verify real Win32 WM_LBUTTONDOWN + WM_LBUTTONUP emit paired LeftDown + LeftUp DIP events.
+    let work = primary_work_area_dips(primary_monitor_dpi());
+    let anchor = Rect::new(work.right() - 40.0, work.bottom(), 24.0, 24.0);
+    let popover = PopoverWindow::create(anchor, theme).expect("PopoverWindow::create");
+    let dpi = window_dpi(popover.hwnd());
+    let px = scale_dip_to_px(30.0, dpi);
+    let py = scale_dip_to_px(100.0, dpi);
+    let _ = popover.drain_events();
+    // SAFETY: sends WM_LBUTTONDOWN and WM_LBUTTONUP to our owned PopoverWindow HWND.
+    unsafe {
+        let _ = SendMessageW(
+            popover.hwnd(),
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(pack_lparam(px, py)),
+        );
+        let _ = SendMessageW(popover.hwnd(), WM_LBUTTONUP, Some(WPARAM(0)), Some(pack_lparam(px, py)));
+    }
+    let evs = popover.drain_events();
+    assert!(
+        evs.iter().any(|e| matches!(e, ShellWindowEvent::LeftDown { .. })),
+        "expected LeftDown in {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(e, ShellWindowEvent::LeftUp { .. })),
+        "expected LeftUp in {evs:?}"
+    );
+}

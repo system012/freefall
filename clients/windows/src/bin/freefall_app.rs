@@ -1090,18 +1090,23 @@ mod gui {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct PopoverMicSnapshot {
+        listening: bool,
+        audio_level: f32,
+        time_secs: f32,
+        listening_secs: f32,
+    }
+
     fn build_popover_state(
         session_status: &SessionStatus,
         frame_label: Option<&str>,
         bridge: &UiBridge,
         popover_ask_text: &str,
-        is_listening: bool,
-        audio_level: f32,
-        time_secs: f32,
-        listening_secs: f32,
+        mic: PopoverMicSnapshot,
     ) -> PopoverVisualState {
         // Match macOS PopoverView.statusText: concise pill label ("Listening" ONLY when mic is open).
-        let status_label = if is_listening {
+        let status_label = if mic.listening {
             "Listening".into()
         } else {
             match session_status {
@@ -1120,10 +1125,10 @@ mod gui {
             privacy_banner: Some(privacy_banner_text(&bridge.settings)),
             ask_text: popover_ask_text.to_string(),
             hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
-            listening: is_listening,
-            audio_level,
-            time_secs,
-            listening_secs,
+            listening: mic.listening,
+            audio_level: mic.audio_level,
+            time_secs: mic.time_secs,
+            listening_secs: mic.listening_secs,
             live_on: bridge.live_active,
             mode: bridge.settings.mode,
             drive_consent: bridge.settings.drive_consent,
@@ -1843,10 +1848,12 @@ mod gui {
                                     None,
                                     &bridge,
                                     &popover_ask_text,
-                                    bridge.effective_listening(voice.capture.is_running()),
-                                    voice.active_level().max(voice_out_level),
-                                    now as f32,
-                                    voice.current_capture_secs(),
+                                    PopoverMicSnapshot {
+                                        listening: bridge.effective_listening(voice.capture.is_running()),
+                                        audio_level: voice.active_level().max(voice_out_level),
+                                        time_secs: now as f32,
+                                        listening_secs: voice.current_capture_secs(),
+                                    },
                                 );
                                 let _ = popover.render(&ctx, anchor, &pop_state, theme);
                                 popover.show();
@@ -1884,10 +1891,12 @@ mod gui {
                                 None,
                                 &bridge,
                                 &popover_ask_text,
-                                bridge.effective_listening(voice.capture.is_running()),
-                                voice.active_level().max(voice_out_level),
-                                now as f32,
-                                voice.current_capture_secs(),
+                                PopoverMicSnapshot {
+                                    listening: bridge.effective_listening(voice.capture.is_running()),
+                                    audio_level: voice.active_level().max(voice_out_level),
+                                    time_secs: now as f32,
+                                    listening_secs: voice.current_capture_secs(),
+                                },
                             );
                             let _ = popover.render(&ctx, anchor, &pop_state, theme);
                             popover.show();
@@ -1911,10 +1920,12 @@ mod gui {
                                             None,
                                             &bridge,
                                             &popover_ask_text,
-                                            bridge.effective_listening(voice.capture.is_running()),
-                                            voice.active_level().max(voice_out_level),
-                                            now as f32,
-                                            voice.current_capture_secs(),
+                                            PopoverMicSnapshot {
+                                                listening: bridge.effective_listening(voice.capture.is_running()),
+                                                audio_level: voice.active_level().max(voice_out_level),
+                                                time_secs: now as f32,
+                                                listening_secs: voice.current_capture_secs(),
+                                            },
                                         );
                                         let _ = popover.render(&ctx, anchor, &pop_state, theme);
                                         popover.show();
@@ -2940,10 +2951,12 @@ mod gui {
                     frame.label_text.as_deref(),
                     &bridge,
                     &popover_ask_text,
-                    mic_listening,
-                    effective_audio_level,
-                    now as f32,
-                    voice.current_capture_secs(),
+                    PopoverMicSnapshot {
+                        listening: mic_listening,
+                        audio_level: effective_audio_level,
+                        time_secs: now as f32,
+                        listening_secs: voice.current_capture_secs(),
+                    },
                 );
                 let anchor = tray.anchor_rect_dips(popover.dpi());
                 let _ = popover.render(&ctx, anchor, &pop_state, theme);
