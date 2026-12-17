@@ -141,8 +141,8 @@ mod gui {
         TtsEngine, format_brain_launch_options,
     };
     use freefall_windows::ui::layout::{
-        CommandBarLayout, HISTORY_H, HISTORY_W, HistoryLayout, ONBOARDING_H, ONBOARDING_W, PopoverLayout, SETTINGS_H,
-        SETTINGS_W, layout_history,
+        CommandBarLayout, HISTORY_H, HISTORY_W, HistoryLayout, ONBOARDING_H, ONBOARDING_W, PopoverLayout, Rect,
+        SETTINGS_H, SETTINGS_W, layout_history,
     };
     use freefall_windows::ui::onboarding::{
         OnboardingFacts, OnboardingFlow, OnboardingStep, ProviderId, is_refused_private_app,
@@ -556,6 +556,7 @@ mod gui {
             let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Connected));
 
             let mut active_streaming = false;
+            let mut live_streaming = false;
             let mut last_capture = Instant::now();
             let mut shutdown = false;
 
@@ -584,18 +585,19 @@ mod gui {
                             }
                         }
                         UiToSession::EndAudio => {
-                            let _ = client.capture_once();
-                            last_capture = Instant::now();
-                            active_streaming = true;
                             if client.end_audio().is_err() {
                                 reconnect_now = true;
                                 break;
                             }
+                            let _ = client.capture_once();
+                            last_capture = Instant::now();
+                            active_streaming = true;
                         }
                         UiToSession::LiveStart { speak } => {
                             cancel_confirm.store(false, Ordering::SeqCst);
                             let _ = client.capture_once();
                             last_capture = Instant::now();
+                            live_streaming = true;
                             active_streaming = true;
                             if client.live_start(speak).is_err() {
                                 reconnect_now = true;
@@ -603,6 +605,7 @@ mod gui {
                             }
                         }
                         UiToSession::LiveStop => {
+                            live_streaming = false;
                             active_streaming = false;
                             let _ = client.live_stop();
                         }
@@ -662,6 +665,7 @@ mod gui {
                         }
                         UiToSession::Stop => {
                             cancel_confirm.store(true, Ordering::SeqCst);
+                            live_streaming = false;
                             active_streaming = false;
                             let _ = client.release_input();
                             playback.stop();
@@ -686,6 +690,7 @@ mod gui {
                 match client.poll_user() {
                     Ok(Decision::KillAll) => {
                         cancel_confirm.store(true, Ordering::SeqCst);
+                        live_streaming = false;
                         active_streaming = false;
                         playback.stop();
                         let _ = ui_tx.send(SessionToUi::KillSwitchTriggered("Esc pressed twice".into()));
@@ -707,16 +712,40 @@ mod gui {
                 }
 
                 match client.pump(Duration::from_millis(20)) {
-                    Ok(Some(ev)) => {
-                        if let freefall_client_core::protocol::BrainEvent::TaskUpdated(upd) = ev
-                            && matches!(
+                    Ok(Some(ev)) => match ev {
+                        freefall_client_core::protocol::BrainEvent::TaskUpdated(upd)
+                            if matches!(
                                 upd.state.to_ascii_lowercase().as_str(),
                                 "done" | "completed" | "failed" | "error" | "stopped" | "cancelled"
-                            )
+                            ) =>
                         {
-                            active_streaming = false;
+                            if !live_streaming {
+                                active_streaming = false;
+                            }
                         }
-                    }
+                        freefall_client_core::protocol::BrainEvent::Error(_) => {
+                            if !live_streaming {
+                                active_streaming = false;
+                            }
+                        }
+                        freefall_client_core::protocol::BrainEvent::Label(lbl)
+                            if matches!(
+                                lbl.label.to_ascii_lowercase().as_str(),
+                                "listening" | "ready" | "idle" | "done" | "stopped"
+                            ) =>
+                        {
+                            if !live_streaming {
+                                active_streaming = false;
+                            }
+                        }
+                        freefall_client_core::protocol::BrainEvent::LiveState(ls) => {
+                            live_streaming = ls.on;
+                            if !live_streaming {
+                                active_streaming = false;
+                            }
+                        }
+                        _ => {}
+                    },
                     Ok(None) => {}
                     Err(e) => {
                         let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Reconnecting(e)));
@@ -1579,6 +1608,11 @@ mod gui {
         let mut last_cb_sig: (String, Mode, bool, bool, Option<(i32, i32)>, ThemeConfig) =
             (String::new(), bridge.settings.mode, false, false, None, theme);
         let mut last_aux_render = Instant::now() - Duration::from_secs(1);
+        let mut cached_popover_anchor: Option<Rect> = None;
+        let mut last_popover_state: Option<(PopoverVisualState, ThemeConfig, Rect)> = None;
+        let mut last_settings_state: Option<(SettingsVisualState, ThemeConfig)> = None;
+        let mut last_history_state: Option<(HistoryVisualState, ThemeConfig)> = None;
+        let mut last_onboarding_state: Option<(OnboardingVisualState, String, bool, ThemeConfig)> = None;
         overlay.hide();
         draw_panel.hide();
         let settings_hits = SettingsHitAreas::compute();
@@ -1794,6 +1828,13 @@ mod gui {
             }
             let audio_actions = voice.poll_capture(dt as f32);
             dispatch_voice_actions(audio_actions, &ui_to_session);
+            if let Some(err) = voice.capture.take_error() {
+                mic_btn_hold_start = None;
+                bridge.live_active = false;
+                let cancel_acts = voice.on_escape();
+                dispatch_voice_actions(cancel_acts, &ui_to_session);
+                handle_mic_error(err, &mut mic_state, &mut bridge, now);
+            }
 
             // 4. Process CommandBarWindow + System Tray events.
             for ev in command_bar.drain_events() {
@@ -1847,8 +1888,10 @@ mod gui {
                         } else if layout.expand_btn.contains(x, y) {
                             if popover.is_visible() {
                                 popover.hide();
+                                last_popover_state = None;
                             } else {
                                 let anchor = tray.anchor_rect_dips(popover.dpi());
+                                cached_popover_anchor = Some(anchor);
                                 let pop_state = build_popover_state(
                                     &session_status,
                                     None,
@@ -1862,6 +1905,7 @@ mod gui {
                                     },
                                 );
                                 let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                                last_popover_state = Some((pop_state, theme, anchor));
                                 popover.show();
                             }
                         } else if layout.input.contains(x, y) {
@@ -1890,8 +1934,10 @@ mod gui {
                     ShellWindowEvent::TrayLeftClick => {
                         if popover.is_visible() {
                             popover.hide();
+                            last_popover_state = None;
                         } else {
                             let anchor = tray.anchor_rect_dips(popover.dpi());
+                            cached_popover_anchor = Some(anchor);
                             let pop_state = build_popover_state(
                                 &session_status,
                                 None,
@@ -1905,6 +1951,7 @@ mod gui {
                                 },
                             );
                             let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                            last_popover_state = Some((pop_state, theme, anchor));
                             popover.show();
                         }
                     }
@@ -1919,8 +1966,10 @@ mod gui {
                                 TrayMenuAction::TogglePopover => {
                                     if popover.is_visible() {
                                         popover.hide();
+                                        last_popover_state = None;
                                     } else {
                                         let anchor = tray.anchor_rect_dips(popover.dpi());
+                                        cached_popover_anchor = Some(anchor);
                                         let pop_state = build_popover_state(
                                             &session_status,
                                             None,
@@ -1934,6 +1983,7 @@ mod gui {
                                             },
                                         );
                                         let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                                        last_popover_state = Some((pop_state, theme, anchor));
                                         popover.show();
                                     }
                                 }
@@ -1989,6 +2039,7 @@ mod gui {
                     }
                     ShellWindowEvent::TaskbarCreated => {
                         let _ = tray.reinstall();
+                        cached_popover_anchor = None;
                     }
                     ShellWindowEvent::Char(ch) => {
                         if ch == ' ' && ptt_watcher.is_active() {
@@ -2141,6 +2192,8 @@ mod gui {
                     }
                     ShellWindowEvent::DpiChanged { dpi, .. } => {
                         popover.handle_dpi_changed(dpi);
+                        cached_popover_anchor = Some(tray.anchor_rect_dips(popover.dpi()));
+                        last_popover_state = None;
                     }
                     ShellWindowEvent::Char(ch) => {
                         if ch == ' ' && ptt_watcher.is_active() {
@@ -2990,13 +3043,23 @@ mod gui {
                         &popover_ask_text,
                         PopoverMicSnapshot {
                             listening: mic_listening,
-                            audio_level: effective_audio_level,
-                            time_secs: now as f32,
-                            listening_secs: voice.current_capture_secs(),
+                            audio_level: if mic_listening { effective_audio_level } else { 0.0 },
+                            time_secs: if mic_listening { now as f32 } else { 0.0 },
+                            listening_secs: if mic_listening { voice.current_capture_secs() } else { 0.0 },
                         },
                     );
-                    let anchor = tray.anchor_rect_dips(popover.dpi());
-                    let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                    let anchor = *cached_popover_anchor.get_or_insert_with(|| tray.anchor_rect_dips(popover.dpi()));
+                    let needs_render = last_popover_state
+                        .as_ref()
+                        .is_none_or(|(prev, prev_theme, prev_anchor)| {
+                            prev != &pop_state || *prev_theme != theme || *prev_anchor != anchor
+                        });
+                    if needs_render {
+                        let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                        last_popover_state = Some((pop_state, theme, anchor));
+                    }
+                } else {
+                    last_popover_state = None;
                 }
 
                 if settings_dialog.is_visible() {
@@ -3021,7 +3084,15 @@ mod gui {
                         key_focused: dialog_focus == ActiveDialogFocus::SettingsKey,
                         hovered_point: settings_hover,
                     };
-                    let _ = settings_dialog.render_settings(&ctx, &st_state, theme);
+                    let needs_render = last_settings_state
+                        .as_ref()
+                        .is_none_or(|(prev, prev_theme)| prev != &st_state || *prev_theme != theme);
+                    if needs_render {
+                        let _ = settings_dialog.render_settings(&ctx, &st_state, theme);
+                        last_settings_state = Some((st_state, theme));
+                    }
+                } else {
+                    last_settings_state = None;
                 }
 
                 if history_dialog.is_visible() {
@@ -3032,11 +3103,19 @@ mod gui {
                     let h_state = HistoryVisualState {
                         search_query: history_search_query.clone(),
                         search_focused: dialog_focus == ActiveDialogFocus::HistorySearch,
-                        now_epoch_s: now_epoch,
+                        now_epoch_s: (now_epoch / 30) * 30,
                         tasks: history_tasks,
                         selected_index: history_selected_index,
                     };
-                    let _ = history_dialog.render_history(&ctx, &h_state, theme);
+                    let needs_render = last_history_state
+                        .as_ref()
+                        .is_none_or(|(prev, prev_theme)| prev != &h_state || *prev_theme != theme);
+                    if needs_render {
+                        let _ = history_dialog.render_history(&ctx, &h_state, theme);
+                        last_history_state = Some((h_state, theme));
+                    }
+                } else {
+                    last_history_state = None;
                 }
 
                 if onboarding_dialog.is_visible() {
@@ -3065,13 +3144,27 @@ mod gui {
                         primary_label,
                         hovered_point: onboarding_hover,
                     };
-                    let _ = onboarding_dialog.render_onboarding_interactive(
-                        &ctx,
-                        &ob_state,
-                        &api_key_draft,
-                        dialog_focus == ActiveDialogFocus::OnboardingKey,
-                        theme,
+                    let ob_key_focused = dialog_focus == ActiveDialogFocus::OnboardingKey;
+                    let needs_render = last_onboarding_state.as_ref().is_none_or(
+                        |(prev, prev_key, prev_focused, prev_theme)| {
+                            prev != &ob_state
+                                || prev_key != &api_key_draft
+                                || *prev_focused != ob_key_focused
+                                || *prev_theme != theme
+                        },
                     );
+                    if needs_render {
+                        let _ = onboarding_dialog.render_onboarding_interactive(
+                            &ctx,
+                            &ob_state,
+                            &api_key_draft,
+                            ob_key_focused,
+                            theme,
+                        );
+                        last_onboarding_state = Some((ob_state, api_key_draft.clone(), ob_key_focused, theme));
+                    }
+                } else {
+                    last_onboarding_state = None;
                 }
                 last_aux_render = Instant::now();
             }

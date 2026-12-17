@@ -49,8 +49,10 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 };
 /// `Windows.Foundation.IAsyncInfo` IID (`{00000036-0000-0000-C000-000000000046}`).
 const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
-/// 100 ms buffer in 100-nanosecond REFERENCE_TIME units.
+/// 100 ms render buffer in 100-nanosecond REFERENCE_TIME units.
 const BUFFER_DURATION_HNS: i64 = 1_000_000;
+/// 250 ms capture buffer in 100-nanosecond REFERENCE_TIME units (extra headroom for Bluetooth HFP jitter).
+const CAPTURE_BUFFER_DURATION_HNS: i64 = 2_500_000;
 /// Win32 process creation flag to hide the console window for child helpers.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -320,7 +322,9 @@ unsafe fn activate_and_init_capture_client(
         cbSize: 0,
     };
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    match unsafe { auto_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_DURATION_HNS, 0, &proto_wf, None) } {
+    match unsafe {
+        auto_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, CAPTURE_BUFFER_DURATION_HNS, 0, &proto_wf, None)
+    } {
         Ok(()) => return Ok((auto_client, AudioFormat::PROTOCOL_PCM16)),
         Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
         Err(_) => {
@@ -354,7 +358,9 @@ unsafe fn activate_and_init_capture_client(
             return Err(CaptureInitError::Other(msg));
         }
     };
-    let init_res = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None) };
+    let init_res = unsafe {
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, CAPTURE_BUFFER_DURATION_HNS, 0, mix_ptr, None)
+    };
     unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
     init_res.map_err(|e| {
         if e.code() == E_ACCESSDENIED {
@@ -582,10 +588,13 @@ pub fn sample_microphone_peak_rms(device_id: Option<&str>, duration: Duration) -
 // ------------------------------------------------------------------ WASAPI Capture
 
 /// Native Windows WASAPI microphone capture streaming 24 kHz mono PCM16LE chunks.
+/// Starts and stops asynchronously on a background worker thread so slow Bluetooth HFP
+/// SCO activation/teardown never stalls the Win32 UI message loop.
 #[derive(Default)]
 pub struct WasapiCapture {
     stop_flag: Option<Arc<AtomicBool>>,
     rx: Option<Receiver<Vec<u8>>>,
+    err_rx: Option<Receiver<String>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -609,7 +618,7 @@ impl AudioCaptureBackend for WasapiCapture {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (err_tx, err_rx) = mpsc::channel::<String>();
         let target_id = device_id.map(str::to_string);
 
         let handle = thread::Builder::new()
@@ -624,6 +633,9 @@ impl AudioCaptureBackend for WasapiCapture {
                         let device = open_capture_device(&enumerator, target_id.as_deref())?;
                         let (client, fmt) =
                             activate_and_init_capture_client(&device).map_err(CaptureInitError::into_string)?;
+                        if stop_clone.load(Ordering::Relaxed) {
+                            return Err(String::new());
+                        }
                         let capture: IAudioCaptureClient = client
                             .GetService()
                             .map_err(|e| format!("WASAPI GetService capture: {e}"))?;
@@ -633,12 +645,11 @@ impl AudioCaptureBackend for WasapiCapture {
                 })();
 
                 let (client, capture, fmt) = match init {
-                    Ok(v) => {
-                        let _ = ready_tx.send(Ok(()));
-                        v
-                    }
+                    Ok(v) => v,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(e));
+                        if !stop_clone.load(Ordering::Relaxed) && !e.is_empty() {
+                            let _ = err_tx.send(e);
+                        }
                         return;
                     }
                 };
@@ -649,7 +660,15 @@ impl AudioCaptureBackend for WasapiCapture {
                 while !stop_clone.load(Ordering::Relaxed) {
                     // SAFETY: reads available WASAPI capture packets and releases each buffer.
                     unsafe {
-                        let mut packet_frames = capture.GetNextPacketSize().unwrap_or(0);
+                        let mut packet_frames = match capture.GetNextPacketSize() {
+                            Ok(n) => n,
+                            Err(e) => {
+                                if !stop_clone.load(Ordering::Relaxed) {
+                                    let _ = err_tx.send(format!("Microphone disconnected ({e})"));
+                                }
+                                break;
+                            }
+                        };
                         if packet_frames == 0 {
                             thread::sleep(Duration::from_millis(5));
                             continue;
@@ -698,32 +717,21 @@ impl AudioCaptureBackend for WasapiCapture {
             })
             .map_err(|e| format!("WASAPI capture thread: {e}"))?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => {
-                self.stop_flag = Some(stop_flag);
-                self.rx = Some(rx);
-                self.worker = Some(handle);
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                Err(e)
-            }
-            Err(_) => {
-                stop_flag.store(true, Ordering::Relaxed);
-                let _ = handle.join();
-                Err("WASAPI capture thread timed out starting".into())
-            }
-        }
+        self.stop_flag = Some(stop_flag);
+        self.rx = Some(rx);
+        self.err_rx = Some(err_rx);
+        self.worker = Some(handle);
+        Ok(())
     }
 
     fn stop(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        // Detach the worker thread so slow Bluetooth HFP teardown (`client.Stop()`)
+        // never blocks the UI message loop.
+        let _ = self.worker.take();
+        self.err_rx = None;
     }
 
     fn drain_chunks(&mut self) -> Vec<Vec<u8>> {
@@ -734,7 +742,11 @@ impl AudioCaptureBackend for WasapiCapture {
     }
 
     fn is_running(&self) -> bool {
-        self.worker.is_some()
+        self.worker.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        self.err_rx.as_ref().and_then(|rx| rx.try_recv().ok())
     }
 }
 

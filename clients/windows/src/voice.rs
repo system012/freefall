@@ -7,6 +7,7 @@
 //! - Backend traits (`AudioCaptureBackend`, `AudioPlaybackBackend`, `LocalTtsBackend`) + fakes
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 // ------------------------------------------------------------------ Protocol v1 constants
 
@@ -689,6 +690,11 @@ pub trait AudioCaptureBackend: Send {
     fn stop(&mut self);
     fn drain_chunks(&mut self) -> Vec<Vec<u8>>;
     fn is_running(&self) -> bool;
+
+    /// Drain any asynchronous startup or runtime capture error without blocking.
+    fn take_error(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// OS speaker playback backend consuming 24 kHz mono PCM16LE chunks.
@@ -933,6 +939,7 @@ pub struct VoiceController<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: L
     output_level: LevelSmoother,
     current_capture: CaptureStats,
     last_capture: Option<CaptureStats>,
+    capture_started_at: Option<Instant>,
 }
 
 impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceController<C, P, L> {
@@ -951,6 +958,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
             output_level: LevelSmoother::new(),
             current_capture: CaptureStats::default(),
             last_capture: None,
+            capture_started_at: None,
         }
     }
 
@@ -993,9 +1001,10 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         self.output_level.level()
     }
 
-    /// Seconds of 24 kHz PCM audio captured in the currently active recording.
+    /// Elapsed seconds in the currently active recording (wall-clock smoothed against audio stall).
     pub fn current_capture_secs(&self) -> f32 {
-        self.current_capture.duration_secs()
+        let wall = self.capture_started_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        wall.max(self.current_capture.duration_secs())
     }
 
     /// Capture statistics for the most recently completed Push-to-Talk utterance.
@@ -1023,6 +1032,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         self.chunker.clear();
         self.current_capture = CaptureStats::default();
         self.capture.start(self.device_id.as_deref())?;
+        self.capture_started_at = Some(Instant::now());
         self.state = VoiceState::Capturing;
         Ok(Vec::new())
     }
@@ -1039,6 +1049,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
             actions.push(VoiceAction::SendAudioChunk(tail));
         }
         self.last_capture = Some(self.current_capture);
+        self.capture_started_at = None;
         actions.push(VoiceAction::EndAudio);
         self.state = VoiceState::Idle;
         self.input_level.reset();
@@ -1070,6 +1081,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         self.chunker.clear();
         self.current_capture = CaptureStats::default();
         self.capture.start(self.device_id.as_deref())?;
+        self.capture_started_at = Some(Instant::now());
         self.input_mode = VoiceInputMode::Live;
         self.state = VoiceState::LiveStreaming;
         Ok(vec![VoiceAction::LiveStart { speak }])
@@ -1085,6 +1097,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         if let Some(tail) = self.chunker.flush() {
             actions.push(VoiceAction::SendAudioChunk(tail));
         }
+        self.capture_started_at = None;
         actions.push(VoiceAction::LiveStop);
         self.input_mode = VoiceInputMode::PushToTalk;
         self.state = VoiceState::Idle;
@@ -1198,6 +1211,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
             VoiceState::Capturing => {
                 self.capture.stop();
                 self.chunker.clear();
+                self.capture_started_at = None;
                 self.state = VoiceState::Idle;
                 self.input_level.reset();
                 Vec::new()

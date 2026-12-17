@@ -1437,7 +1437,7 @@ pub fn draw_command_bar(
 
 // ------------------------------------------------------------------ System Tray Popover
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PopoverVisualState {
     pub status_label: String,
     pub privacy_banner: Option<String>,
@@ -2409,7 +2409,7 @@ pub fn mask_secret_display(draft: &str, saved: bool, focused: bool, key_label: &
 
 // ------------------------------------------------------------------ Onboarding (`720x700` DIP)
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OnboardingVisualState {
     pub step: OnboardingStep,
     pub provider_name: String,
@@ -2931,7 +2931,7 @@ pub fn draw_onboarding(
 
 // ------------------------------------------------------------------ Settings (`700x520` DIP, 7 Interactive Tabs)
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SettingsVisualState {
     pub active_section: usize,
     pub settings: AppSettings,
@@ -4484,7 +4484,7 @@ fn draw_settings_about(
 
 // ------------------------------------------------------------------ History (`780x520` DIP)
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HistoryVisualState {
     pub search_query: String,
     pub search_focused: bool,
