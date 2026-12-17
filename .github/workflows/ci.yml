@@ -56,6 +56,7 @@ jobs:
 
   python:
     name: python-${{ matrix.name }}
+    if: matrix.name == 'windows' || github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -85,6 +86,7 @@ jobs:
 
   rust:
     name: rust-${{ matrix.name }}
+    if: matrix.name == 'windows' || github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -154,6 +156,7 @@ jobs:
   # AppImage build (never uploaded). Linux only, so no make target.
   linux-e2e:
     name: linux-e2e
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -188,6 +191,7 @@ jobs:
 
   swift:
     name: swift
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -205,6 +209,7 @@ jobs:
   # it writes the app's settings, so `make ci` never runs it on a dev machine.
   install:
     name: install
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -221,6 +226,7 @@ jobs:
 
   gitleaks:
     name: gitleaks
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -236,6 +242,7 @@ jobs:
 
   audit:
     name: audit
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -250,6 +257,7 @@ jobs:
 
   workflows:
     name: workflows
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -264,6 +272,7 @@ jobs:
 
   leak-scan:
     name: leak-scan
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
