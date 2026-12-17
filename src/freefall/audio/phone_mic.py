@@ -34,7 +34,6 @@ import os
 import socket
 import ssl
 import struct
-import sys
 from pathlib import Path
 
 from websockets.asyncio.server import ServerConnection, serve
