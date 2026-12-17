@@ -352,21 +352,16 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
-        let (owner_nonce, owner_proof, expected_brain_proof) = match self
-            .cfg
-            .owner_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| s.len() >= 32)
-        {
-            Some(tok) => {
-                let nonce = next_owner_nonce();
-                let app_proof = owner_proof_hex(tok, OWNER_APP_ROLE, &nonce);
-                let brain_proof = owner_proof_hex(tok, OWNER_BRAIN_ROLE, &nonce);
-                (Some(nonce), Some(app_proof), Some(brain_proof))
-            }
-            None => (None, None, None),
-        };
+        let (owner_nonce, owner_proof, expected_brain_proof) =
+            match self.cfg.owner_token.as_deref().map(str::trim).filter(|s| s.len() >= 32) {
+                Some(tok) => {
+                    let nonce = next_owner_nonce();
+                    let app_proof = owner_proof_hex(tok, OWNER_APP_ROLE, &nonce);
+                    let brain_proof = owner_proof_hex(tok, OWNER_BRAIN_ROLE, &nonce);
+                    (Some(nonce), Some(app_proof), Some(brain_proof))
+                }
+                None => (None, None, None),
+            };
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
