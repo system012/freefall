@@ -174,6 +174,8 @@ pub struct AppSettings {
     pub onboarding_step: Option<String>,
     pub open_at_login: bool,
     pub remember_tasks: bool,
+    /// Optional selected WASAPI capture device ID (`None` = Windows system default).
+    pub microphone_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -210,6 +212,7 @@ impl Default for AppSettings {
             onboarding_step: Some("agent".to_string()),
             open_at_login: false,
             remember_tasks: true,
+            microphone_id: None,
         }
     }
 }
@@ -253,6 +256,7 @@ impl AppSettings {
             "onboarding_step": self.onboarding_step,
             "open_at_login": self.open_at_login,
             "remember_tasks": self.remember_tasks,
+            "microphone_id": self.microphone_id,
         });
         serde_json::to_string_pretty(&val).expect("settings serialize")
     }
@@ -366,6 +370,13 @@ impl AppSettings {
         }
         if let Some(b) = v.get("remember_tasks").and_then(Value::as_bool) {
             s.remember_tasks = b;
+        }
+        if let Some(mic) = v.get("microphone_id") {
+            s.microphone_id = mic
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
         }
 
         // One-time migration from pre-v1 installs: disable idle cursor-following by default.
@@ -674,13 +685,28 @@ impl UiBridge {
         }
     }
 
+    /// True only when the local microphone is actually capturing (PTT or Live),
+    /// matching macOS `MenuBarActivity.displayLabel`. The brain sends
+    /// `label="Listening"` whenever idle between tasks even with the mic closed.
+    pub fn effective_listening(&self, mic_capturing: bool) -> bool {
+        mic_capturing || self.live_active
+    }
+
     /// Applies one `ClientEvent` from `freefall_client_core::session` at monotonic time `t`.
     pub fn on_client_event(&mut self, event: &ClientEvent, t: f64, now_epoch_s: i64, secure_rects: &[Rect]) {
         match event {
             ClientEvent::StateChanged(kind) => {
                 let next = match kind {
                     ClientStateKind::Idle => BuddyState::Idle,
-                    ClientStateKind::Listening => BuddyState::Listening,
+                    // Brain sends "Listening" between tasks even when the mic is closed
+                    // (see macOS AppState.swift MenuBarActivity). Keep Idle unless Live is on.
+                    ClientStateKind::Listening => {
+                        if self.live_active {
+                            BuddyState::Listening
+                        } else {
+                            BuddyState::Idle
+                        }
+                    }
                     ClientStateKind::Thinking => BuddyState::Thinking,
                     ClientStateKind::Working => BuddyState::Working,
                     ClientStateKind::Confirming => BuddyState::Waiting,
@@ -692,17 +718,23 @@ impl UiBridge {
             }
             ClientEvent::Label(label) => {
                 if let Some(kind) = ClientStateKind::from_label(label) {
-                    let next = match kind {
-                        ClientStateKind::Idle => BuddyState::Idle,
-                        ClientStateKind::Listening => BuddyState::Listening,
-                        ClientStateKind::Thinking => BuddyState::Thinking,
-                        ClientStateKind::Working => BuddyState::Working,
-                        ClientStateKind::Confirming => BuddyState::Waiting,
-                        ClientStateKind::Paused => BuddyState::Paused,
-                        ClientStateKind::Error => BuddyState::Error,
-                        ClientStateKind::Done => BuddyState::Done,
+                    let (next, detail) = match kind {
+                        ClientStateKind::Idle => (BuddyState::Idle, None),
+                        ClientStateKind::Listening => {
+                            if self.live_active {
+                                (BuddyState::Listening, Some(label.clone()))
+                            } else {
+                                (BuddyState::Idle, None)
+                            }
+                        }
+                        ClientStateKind::Thinking => (BuddyState::Thinking, Some(label.clone())),
+                        ClientStateKind::Working => (BuddyState::Working, Some(label.clone())),
+                        ClientStateKind::Confirming => (BuddyState::Waiting, Some(label.clone())),
+                        ClientStateKind::Paused => (BuddyState::Paused, Some(label.clone())),
+                        ClientStateKind::Error => (BuddyState::Error, Some(label.clone())),
+                        ClientStateKind::Done => (BuddyState::Done, Some(label.clone())),
                     };
-                    self.buddy.set_state(next, Some(label.clone()), t);
+                    self.buddy.set_state(next, detail, t);
                 } else {
                     self.buddy.set_state(BuddyState::Working, Some(label.clone()), t);
                 }

@@ -1441,6 +1441,10 @@ pub struct PopoverVisualState {
     pub privacy_banner: Option<String>,
     pub ask_text: String,
     pub hotkey_ptt: String,
+    pub listening: bool,
+    pub audio_level: f32,
+    pub time_secs: f32,
+    pub listening_secs: f32,
     pub live_on: bool,
     pub mode: Mode,
     pub drive_consent: bool,
@@ -1482,13 +1486,18 @@ pub fn draw_popover(
         false,
     )?;
 
-    let status_pill = Rect::new(layout.settings_btn.x - 90.0, layout.header.y + 3.0, 82.0, 22.0);
-    let status_color = match state.status_label.as_str() {
-        "Working" | "Listening" => palette.canopy,
-        "Ready" => palette.landed,
-        "Not reachable" => palette.cutaway,
-        _ => palette.sky,
-    };
+    let status_pill = Rect::new(layout.settings_btn.x - 102.0, layout.header.y + 3.0, 94.0, 22.0);
+    let status_lower = state.status_label.to_ascii_lowercase();
+    let status_color =
+        if state.listening || status_lower.starts_with("listening") || status_lower.starts_with("working") {
+            palette.canopy
+        } else if status_lower.starts_with("ready") {
+            palette.landed
+        } else if status_lower.contains("error") || status_lower.contains("not reachable") {
+            palette.cutaway
+        } else {
+            palette.sky
+        };
     fill_rounded(rt, status_pill, 11.0, status_color.with_alpha(0.14))?;
     fill_circle(rt, status_pill.x + 10.0, status_pill.y + 11.0, 3.0, status_color)?;
     draw_text(
@@ -1554,14 +1563,36 @@ pub fn draw_popover(
 
     // 3. Ask field (`40 DIP`, `8 DIP` radius, `surface_sunken`, `canopy@60%` focus ring).
     fill_rounded(rt, layout.ask_field, RADIUS_INPUT, palette.surface_sunken)?;
-    stroke_rounded(rt, layout.ask_field, RADIUS_INPUT, palette.canopy.with_alpha(0.55), 1.3)?;
+    let field_border = if state.listening {
+        palette.canopy.with_alpha(0.90)
+    } else {
+        palette.canopy.with_alpha(0.45)
+    };
+    stroke_rounded(
+        rt,
+        layout.ask_field,
+        RADIUS_INPUT,
+        field_border,
+        if state.listening { 1.6 } else { 1.1 },
+    )?;
     let ask_mic_cx = layout.ask_mic_btn.x + layout.ask_mic_btn.w * 0.5;
     let ask_mic_cy = layout.ask_mic_btn.y + layout.ask_mic_btn.h * 0.5;
-    fill_circle(rt, ask_mic_cx, ask_mic_cy, layout.ask_mic_btn.w * 0.5, palette.canopy)?;
-    if matches!(state.status_label.as_str(), "Listening" | "Working") {
-        draw_mic_waveform(rt, ask_mic_cx, ask_mic_cy, 0.78, 0.42, Color::WHITE)?;
+    let ask_mic_r = layout.ask_mic_btn.w * 0.5;
+    if state.listening {
+        // Active mic capture: solid orange circle + live animated 4-bar waveform.
+        fill_circle(rt, ask_mic_cx, ask_mic_cy, ask_mic_r, palette.canopy)?;
+        draw_mic_waveform(
+            rt,
+            ask_mic_cx,
+            ask_mic_cy,
+            state.audio_level.max(0.18),
+            state.time_secs,
+            Color::WHITE,
+        )?;
     } else {
-        draw_mic_icon(rt, ask_mic_cx, ask_mic_cy, Color::WHITE)?;
+        // Idle mic button: transparent with crisp orange ring + orange mic icon (macOS PopoverView parity).
+        stroke_circle(rt, ask_mic_cx, ask_mic_cy, ask_mic_r - 0.6, palette.canopy, 1.3)?;
+        draw_mic_icon(rt, ask_mic_cx, ask_mic_cy, palette.canopy)?;
     }
     let keycap = Rect::new(layout.ask_field.right() - 78.0, layout.ask_field.y + 9.0, 70.0, 22.0);
     fill_rounded(rt, keycap, 5.0, palette.surface)?;
@@ -1569,18 +1600,29 @@ pub fn draw_popover(
     draw_text(
         rt,
         dwrite,
-        &state.hotkey_ptt,
+        if state.listening {
+            "Click Mic"
+        } else {
+            &state.hotkey_ptt
+        },
         keycap,
         Typography::MONO,
-        palette.ink2,
+        if state.listening { palette.canopy } else { palette.ink2 },
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    let (ask_txt, ask_col) = if state.ask_text.is_empty() {
-        ("Ask Freefall…", palette.ink3)
+    let listening_placeholder = if state.listening_secs >= 0.1 {
+        format!("Listening ({:.1}s)…", state.listening_secs)
     } else {
+        "Listening… speak now".to_string()
+    };
+    let (ask_txt, ask_col) = if !state.ask_text.is_empty() {
         (state.ask_text.as_str(), palette.ink)
+    } else if state.listening {
+        (listening_placeholder.as_str(), palette.canopy)
+    } else {
+        ("Ask Freefall…", palette.ink3)
     };
     draw_text(
         rt,
@@ -1598,6 +1640,25 @@ pub fn draw_popover(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
+
+    // Live audio level bar along the bottom edge of Ask field while capturing.
+    if state.listening {
+        let lvl = state.audio_level.clamp(0.0, 1.0);
+        let meter_x = layout.ask_mic_btn.right() + 8.0;
+        let meter_w = (keycap.x - meter_x - 8.0).max(24.0);
+        let meter_y = layout.ask_field.bottom() - 4.5;
+        fill_rounded(
+            rt,
+            Rect::new(meter_x, meter_y, meter_w, 2.5),
+            1.25,
+            palette.ink.with_alpha(0.08),
+        )?;
+        let fill_w = (meter_w * lvl).max(if lvl > 0.01 { 4.0 } else { 0.0 });
+        if fill_w > 0.5 {
+            let meter_col = if lvl >= 0.04 { palette.landed } else { palette.canopy };
+            fill_rounded(rt, Rect::new(meter_x, meter_y, fill_w, 2.5), 1.25, meter_col)?;
+        }
+    }
 
     // Talk hint row.
     draw_text(
@@ -2941,6 +3002,7 @@ pub struct SettingsPaneGeometry {
     pub voice_tts_engine_segments: [Rect; 3],
     pub voice_test_reply_btn: Rect,
     pub voice_stt_engine_segments: [Rect; 2],
+    pub voice_mic_select_btn: Rect,
     pub voice_allow_mic_btn: Rect,
     pub voice_test_mic_btn: Rect,
     pub voice_refresh_mic_btn: Rect,
@@ -3020,6 +3082,7 @@ impl SettingsPaneGeometry {
             Rect::new(v_stt_track.x + vs_w, v_stt_track.y, vs_w, v_stt_track.h),
         ];
         let v_c3 = Rect::new(p.x, v_c2.bottom() + 10.0, p.w, 146.0);
+        let voice_mic_select_btn = Rect::new(v_c3.right() - 14.0 - 108.0, v_c3.y + 51.0, 108.0, 22.0);
         let mic_btn_y = v_c3.y + 106.0;
         let voice_allow_mic_btn = Rect::new(v_c3.x + 14.0, mic_btn_y, 148.0, 26.0);
         let voice_test_mic_btn = Rect::new(voice_allow_mic_btn.right() + 10.0, mic_btn_y, 96.0, 26.0);
@@ -3104,6 +3167,7 @@ impl SettingsPaneGeometry {
             voice_tts_engine_segments,
             voice_test_reply_btn,
             voice_stt_engine_segments,
+            voice_mic_select_btn,
             voice_allow_mic_btn,
             voice_test_mic_btn,
             voice_refresh_mic_btn,
@@ -3696,33 +3760,46 @@ fn draw_settings_voice(
         false,
     )?;
 
-    // Active device subtitle (when known).
+    // Active device subtitle + clickable Switch Mic button (macOS microphone picker parity).
+    let show_mic_switch = state.mic_devices.len() > 1;
     let device_line = if !state.selected_mic_name.is_empty() {
-        if state.mic_devices.len() > 1 {
-            format!(
-                "Device: {} ({} active)",
-                state.selected_mic_name,
-                state.mic_devices.len()
-            )
+        if show_mic_switch {
+            format!("Mic: {} ({} active)", state.selected_mic_name, state.mic_devices.len())
         } else {
-            format!("Device: {}", state.selected_mic_name)
+            format!("Mic: {}", state.selected_mic_name)
         }
     } else if state.mic_privacy_denied {
         "Enable desktop app microphone access in Windows Privacy > Microphone".to_string()
     } else {
         "Click Test Mic to verify live WASAPI capture level".to_string()
     };
+    let device_text_w = if show_mic_switch {
+        (geom.voice_mic_select_btn.x - (c3.x + 14.0) - 8.0).max(80.0)
+    } else {
+        c3.w - 28.0
+    };
     draw_text(
         rt,
         dwrite,
         &device_line,
-        Rect::new(c3.x + 14.0, c3.y + 54.0, c3.w - 28.0, 16.0),
+        Rect::new(c3.x + 14.0, c3.y + 54.0, device_text_w, 16.0),
         Typography::CAPTION,
         palette.ink2,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
+    if show_mic_switch {
+        draw_settings_button_hover(
+            rt,
+            dwrite,
+            geom.voice_mic_select_btn,
+            "Switch Mic ▸",
+            false,
+            is_hovered(state.hovered_point, geom.voice_mic_select_btn),
+            palette,
+        )?;
+    }
 
     // Live / test RMS level bar.
     let bar_track = Rect::new(c3.x + 14.0, c3.y + 78.0, c3.w - 128.0, 12.0);

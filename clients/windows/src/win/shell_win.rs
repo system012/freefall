@@ -37,9 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, RegisterWindowMessageW,
     SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -71,6 +71,7 @@ const CF_UNICODETEXT_FMT: u32 = 13;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellWindowEvent {
     LeftDown { x: f32, y: f32 },
+    LeftUp { x: f32, y: f32 },
     MouseMove { x: f32, y: f32 },
     Char(char),
     KeyDown { vk: u16 },
@@ -1196,6 +1197,19 @@ unsafe extern "system" fn shell_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             push_shell_event(
                 hwnd,
                 ShellWindowEvent::LeftDown {
+                    x: px / scale,
+                    y: py / scale,
+                },
+            );
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let scale = dpi_scale(window_dpi(hwnd));
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            push_shell_event(
+                hwnd,
+                ShellWindowEvent::LeftUp {
                     x: px / scale,
                     y: py / scale,
                 },

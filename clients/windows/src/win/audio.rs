@@ -648,6 +648,8 @@ impl AudioCaptureBackend for WasapiCapture {
                 };
 
                 let frame_bytes = fmt.frame_bytes();
+                let mut resampler = voice::StreamResampler::new(fmt.sample_rate, voice::SAMPLE_RATE);
+                let mut saw_non_silent = false;
                 while !stop_clone.load(Ordering::Relaxed) {
                     // SAFETY: reads available WASAPI capture packets and releases each buffer.
                     unsafe {
@@ -667,13 +669,22 @@ impl AudioCaptureBackend for WasapiCapture {
                                 break;
                             }
                             let byte_len = (num_frames as usize) * frame_bytes;
-                            let pcm16 = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                                let out_samples =
-                                    ((num_frames as u64 * voice::SAMPLE_RATE as u64) / fmt.sample_rate as u64) as usize;
-                                vec![0u8; out_samples * 2]
+                            let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                            let pcm16 = if is_silent {
+                                if !saw_non_silent {
+                                    // Drop leading WASAPI warm-up silence packets (macOS AVAudioEngine parity):
+                                    // a quick tap sends 0 bytes instead of zero-filled frames.
+                                    Vec::new()
+                                } else {
+                                    let out_samples = ((num_frames as u64 * voice::SAMPLE_RATE as u64)
+                                        / fmt.sample_rate as u64)
+                                        as usize;
+                                    vec![0u8; out_samples * 2]
+                                }
                             } else {
+                                saw_non_silent = true;
                                 let raw = std::slice::from_raw_parts(data_ptr, byte_len);
-                                voice::convert_to_24k_mono_pcm16(raw, fmt)
+                                resampler.process_raw(raw, fmt)
                             };
                             let _ = capture.ReleaseBuffer(num_frames);
                             if !pcm16.is_empty() && tx.send(pcm16).is_err() {

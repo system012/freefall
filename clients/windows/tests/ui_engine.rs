@@ -825,3 +825,41 @@ fn settings_v1_to_v2_migration_and_brain_launch_options() {
     assert_eq!(gemini.stt.as_deref(), Some("groq:whisper-large-v3"));
     assert_eq!(gemini.tts.as_deref(), Some("openai-compatible:kokoro"));
 }
+
+#[test]
+fn brain_idle_listening_label_does_not_show_fake_listening_when_mic_closed() {
+    let mut bridge = UiBridge::default();
+    let now = 1_765_900_000;
+
+    // On connect, the brain sends label="Listening" meaning idle/ready between tasks.
+    // With mic closed and Live off, Buddy must stay Idle (macOS MenuBarActivity parity).
+    bridge.on_client_event(&ClientEvent::Label("Listening".into()), 1.0, now, &[]);
+    assert_eq!(bridge.buddy.state(), BuddyState::Idle);
+    assert!(!bridge.effective_listening(false));
+    assert!(bridge.effective_listening(true));
+
+    bridge.on_client_event(&ClientEvent::StateChanged(ClientStateKind::Listening), 1.5, now, &[]);
+    assert_eq!(bridge.buddy.state(), BuddyState::Idle);
+
+    // When Live mode turns on, brain "Listening" maps to Listening and effective_listening is true.
+    bridge.on_client_event(
+        &ClientEvent::LiveState {
+            state: "on".into(),
+            detail: None,
+        },
+        2.0,
+        now,
+        &[],
+    );
+    bridge.on_client_event(&ClientEvent::Label("Listening".into()), 2.1, now, &[]);
+    assert_eq!(bridge.buddy.state(), BuddyState::Listening);
+    assert!(bridge.effective_listening(false));
+
+    // Settings JSON persists selected WASAPI microphone_id cleanly.
+    let s = AppSettings {
+        microphone_id: Some("{0.0.1.00000000}.{usb-mic-1}".into()),
+        ..AppSettings::default()
+    };
+    let parsed = AppSettings::from_json_str(&s.to_json_string()).unwrap();
+    assert_eq!(parsed.microphone_id.as_deref(), Some("{0.0.1.00000000}.{usb-mic-1}"));
+}

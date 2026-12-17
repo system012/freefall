@@ -65,7 +65,64 @@ impl AudioFormat {
     }
 }
 
-/// Downmix interleaved `f32` samples with `channels >= 1` to mono by averaging channels.
+/// Smart multi-channel to mono mixdown matching macOS `Audio.swift` discrete-mic
+/// safety: computes per-channel RMS and arithmetic-mean RMS; if the mean loses
+/// more than 30% of the strongest channel (mono-on-one-side USB interfaces,
+/// 4ch/8ch beamforming arrays, or anti-phase stereo), extracts the strongest
+/// active channel instead of attenuating or cancelling speech.
+fn mix_channels_to_mono(channels: usize, frames: usize, sample_at: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+    if channels == 0 || frames == 0 {
+        return Vec::new();
+    }
+    if channels == 1 {
+        let mut out = Vec::with_capacity(frames);
+        for f in 0..frames {
+            out.push(sample_at(f, 0));
+        }
+        return out;
+    }
+
+    let inv = 1.0 / (channels as f32);
+    let mut ch_energy = vec![0.0_f64; channels];
+    let mut avg_energy = 0.0_f64;
+    let mut avg_out = Vec::with_capacity(frames);
+
+    for f in 0..frames {
+        let mut sum = 0.0_f32;
+        for (c, e) in ch_energy.iter_mut().enumerate() {
+            let s = sample_at(f, c);
+            let s_clean = if s.is_finite() { s } else { 0.0 };
+            *e += (s_clean as f64) * (s_clean as f64);
+            sum += s_clean;
+        }
+        let avg = sum * inv;
+        avg_energy += (avg as f64) * (avg as f64);
+        avg_out.push(avg);
+    }
+
+    let mut best_ch = 0usize;
+    let mut best_energy = 0.0_f64;
+    for (c, &e) in ch_energy.iter().enumerate() {
+        if e > best_energy {
+            best_energy = e;
+            best_ch = c;
+        }
+    }
+
+    // Compare RMS: avg_rms < 0.70 * best_rms  <=>  avg_energy < 0.49 * best_energy.
+    if best_energy > 0.0 && avg_energy < 0.49 * best_energy {
+        let mut out = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let s = sample_at(f, best_ch);
+            out.push(if s.is_finite() { s } else { 0.0 });
+        }
+        out
+    } else {
+        avg_out
+    }
+}
+
+/// Downmix interleaved `f32` samples with `channels >= 1` to mono safely.
 pub fn downmix_f32_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
     let ch = channels as usize;
     if ch == 0 || samples.is_empty() {
@@ -75,13 +132,7 @@ pub fn downmix_f32_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
         return samples.to_vec();
     }
     let frames = samples.len() / ch;
-    let inv = 1.0 / (ch as f32);
-    let mut out = Vec::with_capacity(frames);
-    for frame in samples.chunks_exact(ch) {
-        let sum: f32 = frame.iter().copied().sum();
-        out.push(sum * inv);
-    }
-    out
+    mix_channels_to_mono(ch, frames, |f, c| samples[f * ch + c])
 }
 
 /// Downmix interleaved `i16` samples to mono `f32` normalized in `[-1.0, 1.0]`.
@@ -91,13 +142,8 @@ pub fn downmix_i16_to_mono_f32(samples: &[i16], channels: u16) -> Vec<f32> {
         return Vec::new();
     }
     let frames = samples.len() / ch;
-    let inv = 1.0 / ((ch as f32) * 32_768.0);
-    let mut out = Vec::with_capacity(frames);
-    for frame in samples.chunks_exact(ch) {
-        let sum: f32 = frame.iter().map(|&s| s as f32).sum();
-        out.push(sum * inv);
-    }
-    out
+    let inv = 1.0 / 32_768.0_f32;
+    mix_channels_to_mono(ch, frames, |f, c| samples[f * ch + c] as f32 * inv)
 }
 
 /// Downmix interleaved packed 24-bit signed little-endian PCM bytes (3 bytes/sample)
@@ -109,17 +155,12 @@ pub fn downmix_i24_to_mono_f32(raw: &[u8], channels: u16) -> Vec<f32> {
         return Vec::new();
     }
     let frames = raw.len() / frame_bytes;
-    let inv = 1.0 / ((ch as f64) * 8_388_608.0);
-    let mut out = Vec::with_capacity(frames);
-    for frame in raw.chunks_exact(frame_bytes) {
-        let mut sum = 0.0_f64;
-        for sample in frame.chunks_exact(3) {
-            let s = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
-            sum += s as f64;
-        }
-        out.push((sum * inv) as f32);
-    }
-    out
+    let inv = 1.0 / 8_388_608.0_f64;
+    mix_channels_to_mono(ch, frames, |f, c| {
+        let base = f * frame_bytes + c * 3;
+        let s = i32::from_le_bytes([0, raw[base], raw[base + 1], raw[base + 2]]) >> 8;
+        (s as f64 * inv) as f32
+    })
 }
 
 /// Downmix interleaved `i32` samples (32-bit PCM or MSB-aligned 24-in-32 container)
@@ -130,13 +171,8 @@ pub fn downmix_i32_to_mono_f32(samples: &[i32], channels: u16) -> Vec<f32> {
         return Vec::new();
     }
     let frames = samples.len() / ch;
-    let inv = 1.0 / ((ch as f64) * 2_147_483_648.0);
-    let mut out = Vec::with_capacity(frames);
-    for frame in samples.chunks_exact(ch) {
-        let sum: f64 = frame.iter().map(|&s| s as f64).sum();
-        out.push((sum * inv) as f32);
-    }
-    out
+    let inv = 1.0 / 2_147_483_648.0_f64;
+    mix_channels_to_mono(ch, frames, |f, c| (samples[f * ch + c] as f64 * inv) as f32)
 }
 
 /// Linearly resample a mono `f32` buffer from `from_rate` Hz to `to_rate` Hz.
@@ -163,6 +199,107 @@ pub fn resample_linear(mono: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
         out.push(s0 + (s1 - s0) * frac);
     }
     out
+}
+
+/// Continuous streaming linear resampler preserving fractional sample phase and the
+/// boundary sample across consecutive WASAPI capture packets (e.g. 44.1 kHz -> 24 kHz)
+/// so there are zero packet-boundary clicks or sample drift.
+#[derive(Debug, Clone)]
+pub struct StreamResampler {
+    from_rate: u32,
+    to_rate: u32,
+    phase: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StreamResampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        Self {
+            from_rate,
+            to_rate,
+            phase: 0.0,
+            prev_sample: None,
+        }
+    }
+
+    /// Resample one contiguous block of mono `f32` samples continuously.
+    pub fn process_mono(&mut self, mono: &[f32]) -> Vec<f32> {
+        if mono.is_empty() || self.from_rate == 0 || self.to_rate == 0 {
+            return Vec::new();
+        }
+        if self.from_rate == self.to_rate {
+            self.prev_sample = mono.last().copied();
+            return mono.to_vec();
+        }
+        let ratio = (self.from_rate as f64) / (self.to_rate as f64);
+        let n = mono.len();
+        let n_f = n as f64;
+        let prev = self.prev_sample.unwrap_or(mono[0]);
+        let est = ((n_f - self.phase) / ratio).ceil().max(0.0) as usize;
+        let mut out = Vec::with_capacity(est + 1);
+
+        // Input sample at virtual index `k` in `-1..n` where `-1` is `prev` from the
+        // preceding packet and `0..n` is `mono`.
+        while self.phase < n_f {
+            let idx = self.phase.floor() as isize;
+            let frac = (self.phase - idx as f64) as f32;
+            let s0 = if idx < 0 { prev } else { mono[(idx as usize).min(n - 1)] };
+            let s1 = if idx + 1 < 0 {
+                prev
+            } else if (idx + 1) as usize >= n {
+                break;
+            } else {
+                mono[(idx + 1) as usize]
+            };
+            out.push(s0 + (s1 - s0) * frac);
+            self.phase += ratio;
+        }
+        self.phase -= n_f;
+        self.prev_sample = Some(mono[n - 1]);
+        out
+    }
+
+    /// Convert raw WASAPI bytes in `fmt` directly to continuous 24 kHz mono PCM16LE bytes.
+    pub fn process_raw(&mut self, raw: &[u8], fmt: AudioFormat) -> Vec<u8> {
+        if raw.is_empty() || fmt.channels == 0 || fmt.sample_rate == 0 {
+            return Vec::new();
+        }
+        if fmt == AudioFormat::PROTOCOL_PCM16 && self.from_rate == SAMPLE_RATE && self.to_rate == SAMPLE_RATE {
+            let even = raw.len() - (raw.len() % 2);
+            return raw[..even].to_vec();
+        }
+        let mono = decode_raw_to_mono_f32(raw, fmt);
+        let resampled = self.process_mono(&mono);
+        f32_to_pcm16le(&resampled)
+    }
+}
+
+/// Decode raw little-endian audio bytes in `fmt` to mono `f32` in `[-1.0, 1.0]`.
+fn decode_raw_to_mono_f32(raw: &[u8], fmt: AudioFormat) -> Vec<f32> {
+    match fmt.format {
+        SampleFormat::Float32 => {
+            let mut floats = Vec::with_capacity(raw.len() / 4);
+            for chunk in raw.chunks_exact(4) {
+                floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            downmix_f32_to_mono(&floats, fmt.channels)
+        }
+        SampleFormat::Int16 => {
+            let mut ints = Vec::with_capacity(raw.len() / 2);
+            for chunk in raw.chunks_exact(2) {
+                ints.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            downmix_i16_to_mono_f32(&ints, fmt.channels)
+        }
+        SampleFormat::Int24 => downmix_i24_to_mono_f32(raw, fmt.channels),
+        SampleFormat::Int32 => {
+            let mut ints = Vec::with_capacity(raw.len() / 4);
+            for chunk in raw.chunks_exact(4) {
+                ints.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            downmix_i32_to_mono_f32(&ints, fmt.channels)
+        }
+    }
 }
 
 /// Convert mono `f32` samples in `[-1.0, 1.0]` to little-endian PCM16 bytes.
@@ -197,30 +334,7 @@ pub fn convert_to_24k_mono_pcm16(raw: &[u8], fmt: AudioFormat) -> Vec<u8> {
         let even = raw.len() - (raw.len() % 2);
         return raw[..even].to_vec();
     }
-    let mono = match fmt.format {
-        SampleFormat::Float32 => {
-            let mut floats = Vec::with_capacity(raw.len() / 4);
-            for chunk in raw.chunks_exact(4) {
-                floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            downmix_f32_to_mono(&floats, fmt.channels)
-        }
-        SampleFormat::Int16 => {
-            let mut ints = Vec::with_capacity(raw.len() / 2);
-            for chunk in raw.chunks_exact(2) {
-                ints.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            downmix_i16_to_mono_f32(&ints, fmt.channels)
-        }
-        SampleFormat::Int24 => downmix_i24_to_mono_f32(raw, fmt.channels),
-        SampleFormat::Int32 => {
-            let mut ints = Vec::with_capacity(raw.len() / 4);
-            for chunk in raw.chunks_exact(4) {
-                ints.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            downmix_i32_to_mono_f32(&ints, fmt.channels)
-        }
-    };
+    let mono = decode_raw_to_mono_f32(raw, fmt);
     let resampled = resample_linear(&mono, fmt.sample_rate, SAMPLE_RATE);
     f32_to_pcm16le(&resampled)
 }
@@ -402,6 +516,15 @@ pub fn rms_raw(pcm16: &[u8]) -> f32 {
         sum += s * s;
     }
     (sum / n as f64).sqrt().clamp(0.0, 1.0) as f32
+}
+
+/// RMS level in dBFS (`-120.0` for digital silence), matching Python `freefall.audio.vad.rms_dbfs`.
+pub fn rms_dbfs(pcm16: &[u8]) -> f32 {
+    let r = rms_raw(pcm16);
+    if r <= 0.0 {
+        return -120.0;
+    }
+    (20.0 * (r as f64).log10()) as f32
 }
 
 /// Perceptual RMS level in `[0.0, 1.0]` (dBFS `-50..0` mapped linearly, matching
@@ -730,6 +853,69 @@ pub enum VoiceAction {
     LiveStop,
 }
 
+/// Per-utterance audio capture telemetry recorded on the client side for live
+/// metering and actionable `"No speech heard"` diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureStats {
+    pub total_bytes: usize,
+    pub peak_level: f32,
+    pub peak_dbfs: f32,
+    pub non_silent_chunks: usize,
+}
+
+impl Default for CaptureStats {
+    fn default() -> Self {
+        Self {
+            total_bytes: 0,
+            peak_level: 0.0,
+            peak_dbfs: -120.0,
+            non_silent_chunks: 0,
+        }
+    }
+}
+
+impl CaptureStats {
+    /// Duration of captured 24 kHz mono PCM16LE audio in seconds.
+    pub fn duration_secs(self) -> f32 {
+        (self.total_bytes as f32) / (SAMPLE_RATE as f32 * 2.0)
+    }
+}
+
+/// Format a brain `code="audio"` error with client-side capture telemetry so the
+/// user immediately sees whether the utterance was too short, silent, or rejected by STT.
+pub fn format_no_speech_diagnostic(
+    base_message: &str,
+    stats: Option<CaptureStats>,
+    stt_label: &str,
+    hotkey_ptt: &str,
+) -> String {
+    if !base_message.eq_ignore_ascii_case("No speech heard") {
+        return format!("Error (audio): {base_message}");
+    }
+    let Some(st) = stats else {
+        return format!(
+            "Error (audio): {base_message} — hold {hotkey_ptt} while speaking, or click Mic, speak, then click Mic again"
+        );
+    };
+    let secs = st.duration_secs();
+    let pct = (st.peak_level.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if st.total_bytes == 0 || secs < 0.25 {
+        format!(
+            "Error (audio): No speech heard (captured {secs:.2}s — hold {hotkey_ptt} while speaking, or click Mic, speak, then click Mic again)"
+        )
+    } else if st.peak_dbfs <= -55.0 {
+        format!(
+            "Error (audio): No speech heard (captured {secs:.1}s, peak {:.0} dBFS — mic was silent; pick the right mic in Settings > Voice)",
+            st.peak_dbfs
+        )
+    } else {
+        format!(
+            "Error (audio): No speech heard (sent {secs:.1}s at {pct}% peak / {:.0} dBFS to {stt_label} — STT returned empty)",
+            st.peak_dbfs
+        )
+    }
+}
+
 /// Coordinates microphone capture, 40 ms chunking, RMS smoothing, Push-to-Talk,
 /// Voice/Typing toggle, Live mode, OpenAI `voice_out` playback, Windows Speech
 /// fallback, and immediate interruption on `Esc` or new PTT press.
@@ -745,6 +931,8 @@ pub struct VoiceController<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: L
     chunker: PcmChunker,
     input_level: LevelSmoother,
     output_level: LevelSmoother,
+    current_capture: CaptureStats,
+    last_capture: Option<CaptureStats>,
 }
 
 impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceController<C, P, L> {
@@ -761,6 +949,8 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
             chunker: PcmChunker::default(),
             input_level: LevelSmoother::new(),
             output_level: LevelSmoother::new(),
+            current_capture: CaptureStats::default(),
+            last_capture: None,
         }
     }
 
@@ -791,12 +981,26 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         self.device_id = device_id;
     }
 
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
     pub fn input_level(&self) -> f32 {
         self.input_level.level()
     }
 
     pub fn output_level(&self) -> f32 {
         self.output_level.level()
+    }
+
+    /// Seconds of 24 kHz PCM audio captured in the currently active recording.
+    pub fn current_capture_secs(&self) -> f32 {
+        self.current_capture.duration_secs()
+    }
+
+    /// Capture statistics for the most recently completed Push-to-Talk utterance.
+    pub fn last_capture_stats(&self) -> Option<CaptureStats> {
+        self.last_capture
     }
 
     /// Effective smoothed audio level (`[0.0, 1.0]`) driving UI rings/waveform.
@@ -817,6 +1021,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         self.interrupt_speech();
         self.input_mode = VoiceInputMode::PushToTalk;
         self.chunker.clear();
+        self.current_capture = CaptureStats::default();
         self.capture.start(self.device_id.as_deref())?;
         self.state = VoiceState::Capturing;
         Ok(Vec::new())
@@ -833,6 +1038,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         if let Some(tail) = self.chunker.flush() {
             actions.push(VoiceAction::SendAudioChunk(tail));
         }
+        self.last_capture = Some(self.current_capture);
         actions.push(VoiceAction::EndAudio);
         self.state = VoiceState::Idle;
         self.input_level.reset();
@@ -862,6 +1068,7 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         }
         self.interrupt_speech();
         self.chunker.clear();
+        self.current_capture = CaptureStats::default();
         self.capture.start(self.device_id.as_deref())?;
         self.input_mode = VoiceInputMode::Live;
         self.state = VoiceState::LiveStreaming;
@@ -904,9 +1111,20 @@ impl<C: AudioCaptureBackend, P: AudioPlaybackBackend, L: LocalTtsBackend> VoiceC
         let mut max_raw = 0.0_f32;
         let mut actions = Vec::new();
         for raw in chunks {
+            self.current_capture.total_bytes = self.current_capture.total_bytes.saturating_add(raw.len());
             let lv = rms_level(&raw);
+            let db = rms_dbfs(&raw);
             if lv > max_raw {
                 max_raw = lv;
+            }
+            if lv > self.current_capture.peak_level {
+                self.current_capture.peak_level = lv;
+            }
+            if db > self.current_capture.peak_dbfs {
+                self.current_capture.peak_dbfs = db;
+            }
+            if db > -55.0 {
+                self.current_capture.non_silent_chunks += 1;
             }
             for framed in self.chunker.push(&raw) {
                 actions.push(VoiceAction::SendAudioChunk(framed));
@@ -1248,7 +1466,18 @@ impl PttHoldState {
     }
 
     /// Update with current physical key state (`mods_held`, `trigger_down`).
+    /// Matches macOS Carbon `RegisterEventHotKey` press/release semantics:
+    /// requires the exact modifier chord + trigger key to engage, and stays active
+    /// until the trigger key (`Space`) is released so relaxing `Ctrl` slightly early
+    /// does not cut off speech mid-utterance.
     pub fn update(&mut self, mods: Modifiers, trigger_down: bool) -> PttTransition {
+        if self.active {
+            if !trigger_down {
+                self.active = false;
+                return PttTransition::Released;
+            }
+            return PttTransition::Unchanged;
+        }
         let mods_match = (!self.hotkey.modifiers.ctrl || mods.ctrl)
             && (!self.hotkey.modifiers.alt || mods.alt)
             && (!self.hotkey.modifiers.shift || mods.shift)
@@ -1256,16 +1485,11 @@ impl PttHoldState {
         let extra_alt_blocks = !self.hotkey.modifiers.alt && mods.alt;
         let chord_down = trigger_down && mods_match && !extra_alt_blocks;
 
-        match (self.active, chord_down) {
-            (false, true) => {
-                self.active = true;
-                PttTransition::Pressed
-            }
-            (true, false) => {
-                self.active = false;
-                PttTransition::Released
-            }
-            _ => PttTransition::Unchanged,
+        if chord_down {
+            self.active = true;
+            PttTransition::Pressed
+        } else {
+            PttTransition::Unchanged
         }
     }
 }
@@ -1575,5 +1799,152 @@ mod tests {
             summary: ready.clone(),
         };
         assert_eq!(report.summary, "Ready: HyperX SoloCast (24 kHz)");
+    }
+
+    #[test]
+    fn downmix_preserves_single_active_channel_and_antiphase_stereo() {
+        let frames = 1920usize;
+        let amp = 0.5_f32;
+        let expected_rms = amp / 2.0_f32.sqrt();
+
+        // 1. 4-channel sparse laptop array mic (only channel 2 carries voice, others silent).
+        let mut sparse_4ch = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * amp;
+            sparse_4ch.extend_from_slice(&[0.0, 0.0, s, 0.0]);
+        }
+        let mono_4ch = downmix_f32_to_mono(&sparse_4ch, 4);
+        let pcm_4ch = f32_to_pcm16le(&mono_4ch);
+        assert!(
+            (rms_raw(&pcm_4ch) - expected_rms).abs() < 0.015,
+            "4ch sparse mic must not attenuate by -12 dB (got rms {})",
+            rms_raw(&pcm_4ch)
+        );
+
+        // 2. 2-channel anti-phase stereo (L = +s, R = -s): naive average would cancel to 0!
+        let mut antiphase_2ch = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * amp;
+            antiphase_2ch.push(s);
+            antiphase_2ch.push(-s);
+        }
+        let mono_anti = downmix_f32_to_mono(&antiphase_2ch, 2);
+        let pcm_anti = f32_to_pcm16le(&mono_anti);
+        assert!(
+            (rms_raw(&pcm_anti) - expected_rms).abs() < 0.015,
+            "anti-phase stereo mic must not phase-cancel to zero (got rms {})",
+            rms_raw(&pcm_anti)
+        );
+    }
+
+    #[test]
+    fn stream_resampler_is_continuous_across_44100hz_wasapi_packets() {
+        // Simulate 100 consecutive 448-frame WASAPI shared-mode packets at 44.1 kHz stereo Float32.
+        let fmt = AudioFormat {
+            sample_rate: 44_100,
+            channels: 2,
+            format: SampleFormat::Float32,
+        };
+        let mut resampler = StreamResampler::new(44_100, SAMPLE_RATE);
+        let packet_frames = 448usize;
+        let packets = 100usize;
+        let mut all_pcm = Vec::new();
+        let mut frame_idx = 0usize;
+        for _ in 0..packets {
+            let mut raw = Vec::with_capacity(packet_frames * 2 * 4);
+            for _ in 0..packet_frames {
+                let t = frame_idx as f64 / 44_100.0;
+                let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5;
+                raw.extend_from_slice(&s.to_le_bytes());
+                raw.extend_from_slice(&s.to_le_bytes());
+                frame_idx += 1;
+            }
+            all_pcm.extend_from_slice(&resampler.process_raw(&raw, fmt));
+        }
+        let out_samples = all_pcm.len() / 2;
+        let expected_samples = ((packets * packet_frames) as f64 * 24_000.0 / 44_100.0).round() as usize;
+        assert!(
+            out_samples.abs_diff(expected_samples) <= 2,
+            "expected ~{expected_samples} samples, got {out_samples}"
+        );
+        // Verify click-free waveform continuity: for 440 Hz @ 24 kHz, max step is 0.5 * 2*pi*440/24000 ≈ 0.058.
+        let floats = pcm16le_to_f32(&all_pcm);
+        let max_step = floats.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.08,
+            "continuous StreamResampler must have no packet-boundary clicks (max_step={max_step})"
+        );
+        assert!(rms_dbfs(&all_pcm) > -15.0, "expected loud speech-level tone");
+    }
+
+    #[test]
+    fn ptt_hold_state_stays_active_if_ctrl_releases_before_space() {
+        let mut ptt = PttHoldState::new(parse_hotkey("Ctrl+Space").unwrap());
+        assert_eq!(ptt.update(Modifiers::CTRL, true), PttTransition::Pressed);
+        // Relaxing Ctrl slightly early while still holding Space keeps recording (macOS Carbon parity).
+        assert_eq!(ptt.update(Modifiers::NONE, true), PttTransition::Unchanged);
+        assert!(ptt.is_active());
+        // Releasing Space ends recording.
+        assert_eq!(ptt.update(Modifiers::NONE, false), PttTransition::Released);
+        assert!(!ptt.is_active());
+    }
+
+    #[test]
+    fn voice_controller_tracks_capture_stats_and_formats_no_speech_diagnostics() {
+        let mut vc = VoiceController::new(
+            FakeCaptureBackend::default(),
+            FakePlaybackBackend::default(),
+            FakeLocalTtsBackend::default(),
+        );
+        // Push 1 second of 440 Hz tone.
+        vc.on_ptt_press().unwrap();
+        let mut tone = Vec::with_capacity(SAMPLE_RATE as usize * 2);
+        for i in 0..SAMPLE_RATE as usize {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / SAMPLE_RATE as f64).sin() * 12_000.0) as i16;
+            tone.extend_from_slice(&s.to_le_bytes());
+        }
+        vc.capture.push_chunk(tone);
+        let _ = vc.poll_capture(0.016);
+        assert!(vc.current_capture_secs() > 0.9);
+        let _ = vc.on_ptt_release();
+        let stats = vc.last_capture_stats().expect("stats recorded");
+        assert!(stats.duration_secs() > 0.95);
+        assert!(stats.peak_dbfs > -20.0);
+        assert!(stats.non_silent_chunks >= 1);
+
+        let loud_msg = format_no_speech_diagnostic(
+            "No speech heard",
+            Some(stats),
+            "openai:gpt-4o-mini-transcribe",
+            "Ctrl+Space",
+        );
+        assert!(loud_msg.contains("openai:gpt-4o-mini-transcribe"));
+        assert!(loud_msg.contains("STT returned empty"));
+
+        let short_msg = format_no_speech_diagnostic(
+            "No speech heard",
+            Some(CaptureStats {
+                total_bytes: 1920,
+                peak_level: 0.0,
+                peak_dbfs: -120.0,
+                non_silent_chunks: 0,
+            }),
+            "openai:gpt-4o-mini-transcribe",
+            "Ctrl+Space",
+        );
+        assert!(short_msg.contains("hold Ctrl+Space while speaking"));
+
+        let silent_msg = format_no_speech_diagnostic(
+            "No speech heard",
+            Some(CaptureStats {
+                total_bytes: 48_000 * 2,
+                peak_level: 0.0,
+                peak_dbfs: -95.0,
+                non_silent_chunks: 0,
+            }),
+            "openai:gpt-4o-mini-transcribe",
+            "Ctrl+Space",
+        );
+        assert!(silent_msg.contains("mic was silent"));
     }
 }
