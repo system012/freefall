@@ -37,7 +37,7 @@ fn renders_all_direct2d_ui_snapshots_and_verifies_themes_and_hwnds() {
     };
 
     let reports = win::shots::render_all_shots(&out_dir).expect("render_all_shots");
-    assert_eq!(reports.len(), 25, "expected 13 UI shots + 12 flight frames");
+    assert_eq!(reports.len(), 27, "expected 15 UI shots + 12 flight frames");
 
     let mut by_name = HashMap::new();
     for r in &reports {
@@ -59,6 +59,18 @@ fn renders_all_direct2d_ui_snapshots_and_verifies_themes_and_hwnds() {
     assert!(
         by_name.contains_key("settings_models_dark.png"),
         "missing settings_models_dark.png"
+    );
+    assert!(
+        by_name.contains_key("settings_voice_dark.png"),
+        "missing settings_voice_dark.png"
+    );
+    let hidpi = by_name
+        .get("settings_hidpi_200_dark.png")
+        .expect("missing settings_hidpi_200_dark.png");
+    assert_eq!(
+        (hidpi.width, hidpi.height),
+        (1400, 1040),
+        "settings_hidpi_200_dark.png must be 2x (1400x1040) of 700x520 DIPs"
     );
 
     // Light theme mean luminance must exceed Dark theme mean luminance for every paired shot.

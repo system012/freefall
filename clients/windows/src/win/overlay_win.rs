@@ -31,10 +31,11 @@ use windows::core::w;
 
 use crate::ui::buddy::{BuddyFrame, BuddyModel, ConfirmKeyAction, ConfirmRejectReason};
 use crate::ui::layout::{ConfirmPillLayout, LabelPillLayout, Rect, layout_confirm_pill, layout_label_pill};
-use crate::ui::theme::{BASE_DPI, Palette, ThemeConfig};
+use crate::ui::theme::{Palette, ThemeConfig};
 use crate::win::d2d::{
     D2dContext, draw_confirm_pill, draw_drop_shape, draw_label_pill, draw_speech_bubble, read_wic_bitmap_bgra,
 };
+use crate::win::shell_win::{dpi_scale, px_to_dip, window_dpi};
 
 static OVERLAY_CLASS_ONCE: Once = Once::new();
 const OVERLAY_CLASS_NAME: windows::core::PCWSTR = w!("FreefallOverlayPanel");
@@ -119,10 +120,11 @@ impl OverlayPanel {
             .map_err(|e| format!("OverlayPanel CreateWindowExW: {e}"))?
         };
 
+        let dpi = window_dpi(hwnd);
         let mut panel = Self {
             hwnd,
             bounds: rect,
-            dpi: BASE_DPI,
+            dpi,
             click_through: true,
             exclude_from_capture: !let_model_see_freefall,
             last_confirm_layout: None,
@@ -136,8 +138,22 @@ impl OverlayPanel {
         self.hwnd
     }
 
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// Logical DIP bounds of this overlay panel (`0, 0, w_dip, h_dip`).
+    pub fn bounds_dips(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            px_to_dip(self.bounds.w, self.dpi),
+            px_to_dip(self.bounds.h, self.dpi),
+        )
     }
 
     pub fn is_excluded_from_capture(&self) -> bool {
@@ -261,6 +277,8 @@ impl OverlayPanel {
 
     /// Renders `frame` using Direct2D into a premultiplied BGRA bitmap and presents via `UpdateLayeredWindow`.
     pub fn render(&mut self, ctx: &D2dContext, frame: &BuddyFrame, theme: ThemeConfig) -> Result<(), String> {
+        self.dpi = window_dpi(self.hwnd);
+        let dip_bounds = self.bounds_dips();
         let w = self.bounds.w.max(1.0) as u32;
         let h = self.bounds.h.max(1.0) as u32;
         let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
@@ -284,12 +302,12 @@ impl OverlayPanel {
             draw_drop_shape(&rt, &ctx.factory, &ctx.dwrite, frame, &palette, theme)?;
             if let Some(confirm) = &frame.confirm {
                 let est_w = (confirm.summary.chars().count() as f32 * 7.2).clamp(60.0, 220.0);
-                let layout = layout_confirm_pill(frame.center, self.bounds, est_w);
+                let layout = layout_confirm_pill(frame.center, dip_bounds, est_w);
                 draw_confirm_pill(&rt, &ctx.factory, &ctx.dwrite, &layout, confirm, &palette)?;
                 self.last_confirm_layout = Some(layout);
             } else if let Some(label) = &frame.label_text {
                 let est_w = (label.chars().count() as f32 * 7.2).clamp(36.0, 240.0);
-                let layout = layout_label_pill(frame.center, self.bounds, est_w);
+                let layout = layout_label_pill(frame.center, dip_bounds, est_w);
                 draw_label_pill(&rt, &ctx.dwrite, &layout, frame, &palette)?;
                 self.last_label_layout = Some(layout);
             }
@@ -439,8 +457,9 @@ fn register_overlay_class() {
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(window_dpi(hwnd));
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             // SAFETY: reads extra info of the currently dispatched input message.
             let extra_info = unsafe { GetMessageExtraInfo().0 as i64 };
             push_overlay_event(hwnd, OverlayWindowEvent::LeftDown { x, y, extra_info });

@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Once;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::Win32::Graphics::DirectWrite::{
@@ -17,6 +18,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -26,18 +28,23 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyExW,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
-    HTCAPTION, HWND_TOPMOST, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
+    HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, RegisterWindowMessageW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_NCLBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
     WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::cred::{CredStore, WinCredStore};
+pub use crate::ui::app_state::{TrayClickKind, classify_tray_event, dpi_scale, px_to_dip, scale_dip_to_px};
 use crate::ui::layout::{
     CommandBarLayout, HistoryLayout, OnboardingLayout, PopoverContentFlags, PopoverLayout, Rect, SettingsLayout,
     layout_command_bar, layout_history, layout_onboarding, layout_popover, layout_settings,
@@ -46,12 +53,14 @@ use crate::ui::theme::{BASE_DPI, Color, Palette, ThemeConfig, ThemeMode, Typogra
 use crate::win::d2d::{
     CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
     SettingsPaneGeometry, SettingsVisualState, draw_command_bar, draw_history, draw_onboarding, draw_popover,
-    draw_settings, draw_text, mask_secret_display, onboarding_disclosure_checkbox_rect, read_wic_bitmap_bgra,
-    to_d2d_color, to_d2d_rounded,
+    draw_settings, draw_text, mask_secret_display, onboarding_disclosure_checkbox_rect, onboarding_mic_action_rects,
+    read_wic_bitmap_bgra, to_d2d_color, to_d2d_rounded,
 };
 use crate::win::overlay_win::present_layered_bgra;
+use crate::win::tray::WM_TRAY_ICON;
 
 static SHELL_CLASS_ONCE: Once = Once::new();
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 const SHELL_CLASS_NAME: PCWSTR = w!("FreefallShellWindow");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("Freefall");
@@ -62,10 +71,15 @@ const CF_UNICODETEXT_FMT: u32 = 13;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellWindowEvent {
     LeftDown { x: f32, y: f32 },
+    MouseMove { x: f32, y: f32 },
     Char(char),
     KeyDown { vk: u16 },
     CloseRequested,
     Moved { x: f32, y: f32 },
+    DpiChanged { dpi: f32, suggested: (i32, i32, i32, i32) },
+    TrayLeftClick,
+    TrayRightClick { x: i32, y: i32 },
+    TaskbarCreated,
 }
 
 thread_local! {
@@ -74,7 +88,15 @@ thread_local! {
 
 fn push_shell_event(hwnd: HWND, event: ShellWindowEvent) {
     SHELL_EVENTS.with(|map| {
-        map.borrow_mut().entry(hwnd.0 as isize).or_default().push(event);
+        let mut map = map.borrow_mut();
+        let queue = map.entry(hwnd.0 as isize).or_default();
+        if matches!(event, ShellWindowEvent::MouseMove { .. })
+            && let Some(last @ ShellWindowEvent::MouseMove { .. }) = queue.last_mut()
+        {
+            *last = event;
+            return;
+        }
+        queue.push(event);
     });
 }
 
@@ -231,7 +253,33 @@ pub fn detect_system_theme_mode() -> ThemeMode {
     }
 }
 
-/// Queries the primary monitor work area (excluding taskbar) in DIPs/pixels.
+/// Queries the effective DPI of `hwnd` via `GetDpiForWindow`, falling back to `BASE_DPI` (96.0).
+pub fn window_dpi(hwnd: HWND) -> f32 {
+    if hwnd.0.is_null() {
+        return BASE_DPI;
+    }
+    // SAFETY: GetDpiForWindow returns 0 on failure, handled below.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { BASE_DPI } else { dpi as f32 }
+}
+
+/// Queries the effective DPI of the primary monitor via `GetDpiForMonitor`,
+/// falling back to `GetDpiForSystem` and then `BASE_DPI` (96.0).
+pub fn primary_monitor_dpi() -> f32 {
+    // SAFETY: MonitorFromPoint + GetDpiForMonitor read effective DPI of primary display.
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if !hmon.0.is_null() && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
+            return dpi_x as f32;
+        }
+        let sys = GetDpiForSystem();
+        if sys > 0 { sys as f32 } else { BASE_DPI }
+    }
+}
+
+/// Queries the primary monitor work area (excluding taskbar) in physical pixels.
 pub fn primary_work_area() -> Rect {
     let mut rc = RECT::default();
     // SAFETY: SPI_GETWORKAREA writes into a valid RECT pointer.
@@ -253,6 +301,28 @@ pub fn primary_work_area() -> Rect {
         )
     } else {
         Rect::new(0.0, 0.0, 1920.0, 1040.0)
+    }
+}
+
+/// Converts the primary monitor work area from physical pixels into logical DIPs at `dpi`.
+pub fn primary_work_area_dips(dpi: f32) -> Rect {
+    let work = primary_work_area();
+    Rect::new(
+        px_to_dip(work.x, dpi),
+        px_to_dip(work.y, dpi),
+        px_to_dip(work.w, dpi),
+        px_to_dip(work.h, dpi),
+    )
+}
+
+/// Sets the Win32 mouse cursor to a pointer hand (`IDC_HAND`) when `hand` is true, or default arrow (`IDC_ARROW`).
+pub fn set_hand_cursor(hand: bool) {
+    // SAFETY: loads a standard system cursor and applies it for the current message.
+    unsafe {
+        let id = if hand { IDC_HAND } else { IDC_ARROW };
+        if let Ok(cursor) = LoadCursorW(None, id) {
+            let _ = SetCursor(Some(cursor));
+        }
     }
 }
 
@@ -329,7 +399,8 @@ pub struct CommandBarWindow {
 impl CommandBarWindow {
     pub fn create(saved_pos: Option<(f32, f32)>, theme: ThemeConfig) -> Result<Self, String> {
         register_shell_class();
-        let work = primary_work_area();
+        let init_dpi = primary_monitor_dpi();
+        let work = primary_work_area_dips(init_dpi);
         let layout = layout_command_bar(work, saved_pos, false);
         // Focusable on click so users can type directly into the command bar input field.
         let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
@@ -342,10 +413,10 @@ impl CommandBarWindow {
                 SHELL_CLASS_NAME,
                 w!("Freefall Command Bar"),
                 WS_POPUP,
-                layout.window.x as i32,
-                layout.window.y as i32,
-                layout.window.w as i32,
-                layout.window.h as i32,
+                scale_dip_to_px(layout.window.x, init_dpi),
+                scale_dip_to_px(layout.window.y, init_dpi),
+                scale_dip_to_px(layout.window.w, init_dpi).max(1),
+                scale_dip_to_px(layout.window.h, init_dpi).max(1),
                 None,
                 None,
                 Some(hinst),
@@ -354,16 +425,25 @@ impl CommandBarWindow {
             .map_err(|e| format!("CommandBarWindow CreateWindowExW: {e}"))?
         };
         apply_win11_style(hwnd, BackdropKind::Acrylic, theme.mode == ThemeMode::Dark);
+        let dpi = window_dpi(hwnd);
         Ok(Self {
             hwnd,
             layout,
             visible: false,
-            dpi: BASE_DPI,
+            dpi,
         })
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
+    pub fn handle_dpi_changed(&mut self, new_dpi: f32) {
+        self.dpi = new_dpi.max(BASE_DPI);
     }
 
     pub fn layout(&self) -> CommandBarLayout {
@@ -441,10 +521,11 @@ impl CommandBarWindow {
         saved_pos: Option<(f32, f32)>,
         theme: ThemeConfig,
     ) -> Result<(), String> {
-        self.layout = layout_command_bar(primary_work_area(), saved_pos, state.active);
-        let w = self.layout.window.w.max(1.0) as u32;
-        let h = self.layout.window.h.max(1.0) as u32;
-        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
+        self.dpi = window_dpi(self.hwnd);
+        self.layout = layout_command_bar(primary_work_area_dips(self.dpi), saved_pos, state.active);
+        let phys_w = scale_dip_to_px(self.layout.window.w.max(1.0), self.dpi).max(1) as u32;
+        let phys_h = scale_dip_to_px(self.layout.window.h.max(1.0), self.dpi).max(1) as u32;
+        let (bitmap, rt) = ctx.create_wic_target(phys_w, phys_h, self.dpi)?;
         let palette = Palette::for_config(theme);
 
         // SAFETY: paired BeginDraw/EndDraw.
@@ -466,8 +547,8 @@ impl CommandBarWindow {
         let (bw, bh, pixels) = read_wic_bitmap_bgra(&bitmap)?;
         present_layered_bgra(
             self.hwnd,
-            self.layout.window.x as i32,
-            self.layout.window.y as i32,
+            scale_dip_to_px(self.layout.window.x, self.dpi),
+            scale_dip_to_px(self.layout.window.y, self.dpi),
             bw,
             bh,
             &pixels,
@@ -523,7 +604,12 @@ pub struct PopoverWindow {
 impl PopoverWindow {
     pub fn create(tray_rect: Rect, theme: ThemeConfig) -> Result<Self, String> {
         register_shell_class();
-        let layout = layout_popover(primary_work_area(), tray_rect, PopoverContentFlags::default());
+        let init_dpi = primary_monitor_dpi();
+        let layout = layout_popover(
+            primary_work_area_dips(init_dpi),
+            tray_rect,
+            PopoverContentFlags::default(),
+        );
         let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
 
         // SAFETY: standard Win32 popup window creation.
@@ -534,10 +620,10 @@ impl PopoverWindow {
                 SHELL_CLASS_NAME,
                 w!("Freefall"),
                 WS_POPUP,
-                layout.window.x as i32,
-                layout.window.y as i32,
-                layout.window.w as i32,
-                layout.window.h as i32,
+                scale_dip_to_px(layout.window.x, init_dpi),
+                scale_dip_to_px(layout.window.y, init_dpi),
+                scale_dip_to_px(layout.window.w, init_dpi).max(1),
+                scale_dip_to_px(layout.window.h, init_dpi).max(1),
                 None,
                 None,
                 Some(hinst),
@@ -546,16 +632,25 @@ impl PopoverWindow {
             .map_err(|e| format!("PopoverWindow CreateWindowExW: {e}"))?
         };
         apply_win11_style(hwnd, BackdropKind::Acrylic, theme.mode == ThemeMode::Dark);
+        let dpi = window_dpi(hwnd);
         Ok(Self {
             hwnd,
             layout,
             visible: false,
-            dpi: BASE_DPI,
+            dpi,
         })
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
+    pub fn handle_dpi_changed(&mut self, new_dpi: f32) {
+        self.dpi = new_dpi.max(BASE_DPI);
     }
 
     pub fn layout(&self) -> &PopoverLayout {
@@ -611,16 +706,17 @@ impl PopoverWindow {
         state: &PopoverVisualState,
         theme: ThemeConfig,
     ) -> Result<(), String> {
+        self.dpi = window_dpi(self.hwnd);
         let flags = PopoverContentFlags {
             has_banner: state.privacy_banner.is_some(),
             has_answer: state.answer_text.is_some(),
             has_active_task: state.active_task.is_some(),
             recent_count: state.recent_tasks.len(),
         };
-        self.layout = layout_popover(primary_work_area(), tray_rect, flags);
-        let w = self.layout.window.w.max(1.0) as u32;
-        let h = self.layout.window.h.max(1.0) as u32;
-        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
+        self.layout = layout_popover(primary_work_area_dips(self.dpi), tray_rect, flags);
+        let phys_w = scale_dip_to_px(self.layout.window.w.max(1.0), self.dpi).max(1) as u32;
+        let phys_h = scale_dip_to_px(self.layout.window.h.max(1.0), self.dpi).max(1) as u32;
+        let (bitmap, rt) = ctx.create_wic_target(phys_w, phys_h, self.dpi)?;
         let palette = Palette::for_config(theme);
 
         // SAFETY: paired BeginDraw/EndDraw.
@@ -642,8 +738,8 @@ impl PopoverWindow {
         let (bw, bh, pixels) = read_wic_bitmap_bgra(&bitmap)?;
         present_layered_bgra(
             self.hwnd,
-            self.layout.window.x as i32,
-            self.layout.window.y as i32,
+            scale_dip_to_px(self.layout.window.x, self.dpi),
+            scale_dip_to_px(self.layout.window.y, self.dpi),
             bw,
             bh,
             &pixels,
@@ -690,6 +786,8 @@ pub struct OnboardingHitAreas {
     pub key_input: Rect,
     pub save_key_btn: Rect,
     pub disclosure_checkbox: Rect,
+    pub onboarding_allow_mic_btn: Rect,
+    pub onboarding_refresh_perms_btn: Rect,
     pub back_btn: Rect,
     pub skip_btn: Rect,
     pub primary_btn: Rect,
@@ -703,11 +801,14 @@ impl OnboardingHitAreas {
         let key_input = Rect::new(card1.x + 16.0, card1.y + 94.0, card1.w - 130.0, 24.0);
         let save_key_btn = Rect::new(card1.right() - 106.0, card1.y + 94.0, 90.0, 24.0);
         let disclosure_checkbox = onboarding_disclosure_checkbox_rect(&layout);
+        let (onboarding_allow_mic_btn, onboarding_refresh_perms_btn) = onboarding_mic_action_rects(&layout);
         Self {
             step_pills: layout.step_pills,
             key_input,
             save_key_btn,
             disclosure_checkbox,
+            onboarding_allow_mic_btn,
+            onboarding_refresh_perms_btn,
             back_btn: layout.back_btn,
             skip_btn: layout.skip_btn,
             primary_btn: layout.primary_btn,
@@ -750,6 +851,7 @@ pub struct ShellDialogWindow {
     hwnd: HWND,
     width: u32,
     height: u32,
+    dpi: f32,
     visible: bool,
 }
 
@@ -757,18 +859,8 @@ impl ShellDialogWindow {
     pub fn create(title: &str, width: u32, height: u32, theme: ThemeConfig, show: bool) -> Result<Self, String> {
         register_shell_class();
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | if show { WS_VISIBLE } else { Default::default() };
-        let mut adj = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        // SAFETY: computes outer window dimensions so client area is exactly `width x height`.
-        unsafe {
-            let _ = AdjustWindowRectEx(&mut adj, style, false, Default::default());
-        }
-        let outer_w = (adj.right - adj.left).max(width as i32);
-        let outer_h = (adj.bottom - adj.top).max(height as i32);
+        let init_dpi = primary_monitor_dpi();
+        let (outer_w, outer_h) = dialog_outer_size_px(width, height, style, init_dpi);
         let work = primary_work_area();
         let x = (work.x + (work.w - outer_w as f32) * 0.5).max(work.x) as i32;
         let y = (work.y + (work.h - outer_h as f32) * 0.5).max(work.y) as i32;
@@ -794,10 +886,27 @@ impl ShellDialogWindow {
             .map_err(|e| format!("ShellDialogWindow CreateWindowExW: {e}"))?
         };
         apply_win11_style(hwnd, BackdropKind::Mica, theme.mode == ThemeMode::Dark);
+        let actual_dpi = window_dpi(hwnd);
+        if (actual_dpi - init_dpi).abs() > 0.5 {
+            let (adj_w, adj_h) = dialog_outer_size_px(width, height, style, actual_dpi);
+            // SAFETY: resizes dialog to match actual monitor DPI if different from primary monitor.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    adj_w,
+                    adj_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
         Ok(Self {
             hwnd,
             width,
             height,
+            dpi: actual_dpi,
             visible: show,
         })
     }
@@ -806,8 +915,46 @@ impl ShellDialogWindow {
         self.hwnd
     }
 
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Resizes and repositions the dialog when `WM_DPICHANGED` fires (e.g., moving across monitors).
+    pub fn handle_dpi_changed(&mut self, new_dpi: f32, suggested_rect: Option<RECT>) {
+        self.dpi = new_dpi.max(BASE_DPI);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let (outer_w, outer_h) = dialog_outer_size_px(self.width, self.height, style, self.dpi);
+        // SAFETY: updates dialog outer dimensions for exact logical DIP client size at the new DPI.
+        unsafe {
+            if let Some(rc) = suggested_rect
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    outer_w,
+                    outer_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    outer_w,
+                    outer_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub fn show(&mut self) {
@@ -832,6 +979,21 @@ impl ShellDialogWindow {
         take_shell_events(self.hwnd)
     }
 
+    fn client_render_size(&self) -> (u32, u32, f32) {
+        let dpi = window_dpi(self.hwnd);
+        let mut rc = RECT::default();
+        // SAFETY: queries exact physical client area of our dialog HWND.
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() && rc.right > rc.left && rc.bottom > rc.top {
+            ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32, dpi)
+        } else {
+            (
+                scale_dip_to_px(self.width as f32, dpi).max(1) as u32,
+                scale_dip_to_px(self.height as f32, dpi).max(1) as u32,
+                dpi,
+            )
+        }
+    }
+
     pub fn render_onboarding(
         &self,
         ctx: &D2dContext,
@@ -849,7 +1011,8 @@ impl ShellDialogWindow {
         key_focused: bool,
         theme: ThemeConfig,
     ) -> Result<(), String> {
-        let rt = ctx.create_hwnd_target(self.hwnd, self.width, self.height, BASE_DPI)?;
+        let (cw, ch, dpi) = self.client_render_size();
+        let rt = ctx.create_hwnd_target(self.hwnd, cw, ch, dpi)?;
         let layout: OnboardingLayout = layout_onboarding(110.0);
         let hits = OnboardingHitAreas::compute();
         let palette = Palette::for_config(theme);
@@ -914,7 +1077,8 @@ impl ShellDialogWindow {
         state: &SettingsVisualState,
         theme: ThemeConfig,
     ) -> Result<(), String> {
-        let rt = ctx.create_hwnd_target(self.hwnd, self.width, self.height, BASE_DPI)?;
+        let (cw, ch, dpi) = self.client_render_size();
+        let rt = ctx.create_hwnd_target(self.hwnd, cw, ch, dpi)?;
         let layout: SettingsLayout = layout_settings();
         let palette = Palette::for_config(theme);
         // SAFETY: paired BeginDraw/EndDraw on valid HWND render target.
@@ -934,7 +1098,8 @@ impl ShellDialogWindow {
         state: &HistoryVisualState,
         theme: ThemeConfig,
     ) -> Result<(), String> {
-        let rt = ctx.create_hwnd_target(self.hwnd, self.width, self.height, BASE_DPI)?;
+        let (cw, ch, dpi) = self.client_render_size();
+        let rt = ctx.create_hwnd_target(self.hwnd, cw, ch, dpi)?;
         let fracs = state
             .tasks
             .get(state.selected_index)
@@ -954,6 +1119,33 @@ impl ShellDialogWindow {
     }
 }
 
+fn dialog_outer_size_px(
+    dip_w: u32,
+    dip_h: u32,
+    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    dpi: f32,
+) -> (i32, i32) {
+    let phys_w = scale_dip_to_px(dip_w as f32, dpi).max(1);
+    let phys_h = scale_dip_to_px(dip_h as f32, dpi).max(1);
+    let mut adj = RECT {
+        left: 0,
+        top: 0,
+        right: phys_w,
+        bottom: phys_h,
+    };
+    // SAFETY: computes DPI-accurate outer window size for the requested physical client rect.
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut adj,
+            style,
+            false,
+            Default::default(),
+            dpi.round().max(BASE_DPI) as u32,
+        );
+    }
+    ((adj.right - adj.left).max(phys_w), (adj.bottom - adj.top).max(phys_h))
+}
+
 impl Drop for ShellDialogWindow {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
@@ -968,8 +1160,10 @@ impl Drop for ShellDialogWindow {
 
 fn register_shell_class() {
     SHELL_CLASS_ONCE.call_once(|| {
-        // SAFETY: registers the shell window class once per process.
+        // SAFETY: registers the shell window class and TaskbarCreated message once per process.
         unsafe {
+            let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -985,15 +1179,73 @@ fn register_shell_class() {
 }
 
 unsafe extern "system" fn shell_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        push_shell_event(hwnd, ShellWindowEvent::TaskbarCreated);
+        return LRESULT(0);
+    }
     match msg {
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(window_dpi(hwnd));
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             // SAFETY: sets keyboard focus to the clicked shell window so WM_CHAR arrives here.
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
-            push_shell_event(hwnd, ShellWindowEvent::LeftDown { x, y });
+            push_shell_event(
+                hwnd,
+                ShellWindowEvent::LeftDown {
+                    x: px / scale,
+                    y: py / scale,
+                },
+            );
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let scale = dpi_scale(window_dpi(hwnd));
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            push_shell_event(
+                hwnd,
+                ShellWindowEvent::MouseMove {
+                    x: px / scale,
+                    y: py / scale,
+                },
+            );
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let dpi = ((wparam.0 & 0xFFFF) as u16) as f32;
+            let suggested = if lparam.0 != 0 {
+                // SAFETY: WM_DPICHANGED passes a valid *const RECT in lparam.
+                let rc = unsafe { *(lparam.0 as *const RECT) };
+                (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+            } else {
+                (0, 0, 0, 0)
+            };
+            push_shell_event(hwnd, ShellWindowEvent::DpiChanged { dpi, suggested });
+            return LRESULT(0);
+        }
+        WM_TRAY_ICON => {
+            if let Some(kind) = classify_tray_event(lparam.0) {
+                match kind {
+                    TrayClickKind::Left => push_shell_event(hwnd, ShellWindowEvent::TrayLeftClick),
+                    TrayClickKind::Right => {
+                        let mut x = (wparam.0 & 0xFFFF) as i16 as i32;
+                        let mut y = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        if x == 0 && y == 0 {
+                            let mut pt = POINT::default();
+                            // SAFETY: fallback to physical cursor position when wparam anchor is (0, 0).
+                            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                x = pt.x;
+                                y = pt.y;
+                            }
+                        }
+                        push_shell_event(hwnd, ShellWindowEvent::TrayRightClick { x, y });
+                    }
+                }
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -1020,11 +1272,12 @@ unsafe extern "system" fn shell_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let mut rc = RECT::default();
             // SAFETY: queries updated screen coordinates after drag finishes.
             if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+                let scale = dpi_scale(window_dpi(hwnd));
                 push_shell_event(
                     hwnd,
                     ShellWindowEvent::Moved {
-                        x: rc.left as f32,
-                        y: rc.top as f32,
+                        x: rc.left as f32 / scale,
+                        y: rc.top as f32 / scale,
                     },
                 );
             }

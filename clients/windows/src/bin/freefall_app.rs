@@ -140,7 +140,8 @@ mod gui {
         CaptureScopeSetting, ClockBreakdown, PointerTolerance, StepRecord, StepStatus, SttEngine, TaskRecord, TtsEngine,
     };
     use freefall_windows::ui::layout::{
-        HISTORY_H, HISTORY_W, ONBOARDING_H, ONBOARDING_W, SETTINGS_H, SETTINGS_W, layout_history,
+        CommandBarLayout, HISTORY_H, HISTORY_W, HistoryLayout, ONBOARDING_H, ONBOARDING_W, PopoverLayout, SETTINGS_H,
+        SETTINGS_W, layout_history,
     };
     use freefall_windows::ui::onboarding::{
         OnboardingFacts, OnboardingFlow, OnboardingStep, ProviderId, is_refused_private_app,
@@ -150,11 +151,14 @@ mod gui {
     };
     use freefall_windows::update::{self, UpdateOutcome};
     use freefall_windows::voice::{
-        AudioCaptureBackend, AudioPlaybackBackend, HotkeySet, MicAccessStatus, PttTransition, TtsEngineChoice,
-        VoiceAction, VoiceController, rms_level,
+        AudioCaptureBackend, AudioPlaybackBackend, HotkeySet, MicAccessStatus, MicPrivacyPolicy, MicTestResult,
+        PttTransition, TtsEngineChoice, VoiceAction, VoiceController, rms_level,
     };
     use freefall_windows::win;
-    use freefall_windows::win::audio::{WasapiCapture, WasapiPlayback, WinRtSpeechTts, check_microphone_access};
+    use freefall_windows::win::audio::{
+        WasapiCapture, WasapiPlayback, WinRtSpeechTts, list_capture_devices, open_microphone_privacy_settings,
+        probe_microphone_detail, sample_microphone_peak_rms,
+    };
     use freefall_windows::win::d2d::{
         CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
         SettingsVisualState, history_close_btn_rect, history_list_rows, mode_display_name, provider_cred_key,
@@ -165,16 +169,16 @@ mod gui {
     use freefall_windows::win::shell_win::{
         CommandBarWindow, OnboardingHitAreas, PopoverAnswerHitAreas, PopoverWindow, SettingsHitAreas,
         ShellDialogWindow, ShellWindowEvent, clipboard_get_text, clipboard_set_text, detect_system_theme_mode,
-        has_provider_api_key, save_provider_api_key, set_open_at_login,
+        dpi_scale, has_provider_api_key, primary_monitor_dpi, save_provider_api_key, set_hand_cursor,
+        set_open_at_login,
     };
-    use freefall_windows::win::tray::{TrayIcon, TrayMenuAction, WM_TRAY_ICON};
+    use freefall_windows::win::tray::{TrayIcon, TrayMenuAction};
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetCursorPos, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_LBUTTONUP, WM_QUIT,
-        WM_RBUTTONUP,
+        DispatchMessageW, GetCursorPos, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
     };
 
     const VK_ESCAPE_U16: u16 = 0x1B;
@@ -904,22 +908,205 @@ mod gui {
         }
     }
 
-    fn probe_mic_status() -> (bool, String) {
-        match check_microphone_access() {
-            MicAccessStatus::Granted => (true, "Microphone ready (WASAPI 24 kHz mono)".to_string()),
-            MicAccessStatus::Denied => (
-                false,
-                "Microphone access denied in Windows Privacy Settings".to_string(),
-            ),
-            MicAccessStatus::Unavailable(msg) => (false, format!("Microphone unavailable: {msg}")),
+    #[derive(Debug, Default)]
+    struct MicUiState {
+        status: String,
+        privacy_denied: bool,
+        level_test: Option<f32>,
+        check_counter: u32,
+        devices: Vec<String>,
+        selected_name: String,
+        testing: bool,
+    }
+
+    fn refresh_mic_state(mic: &mut MicUiState, ob_permissions: &mut [bool; 3]) {
+        let report = probe_microphone_detail();
+        mic.check_counter = mic.check_counter.saturating_add(1);
+        mic.privacy_denied = matches!(report.status, MicAccessStatus::Denied)
+            || matches!(
+                report.privacy,
+                MicPrivacyPolicy::DeniedByUser | MicPrivacyPolicy::DeniedByPolicy
+            );
+        mic.status = format!("{} (checked #{})", report.summary, mic.check_counter);
+        mic.selected_name = report.default_device_name.unwrap_or_default();
+        if let Ok(devs) = list_capture_devices() {
+            if mic.selected_name.is_empty()
+                && let Some(def) = devs.iter().find(|d| d.is_default).or_else(|| devs.first())
+            {
+                mic.selected_name = def.name.clone();
+            }
+            mic.devices = devs.into_iter().map(|d| d.name).collect();
+        }
+        ob_permissions[1] = matches!(report.status, MicAccessStatus::Granted);
+    }
+
+    fn probe_onboarding_permissions(mic: &mut MicUiState) -> [bool; 3] {
+        let wgc_ok = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        let mut perms = [wgc_ok, false, true];
+        refresh_mic_state(mic, &mut perms);
+        perms
+    }
+
+    fn handle_mic_error(err: String, mic: &mut MicUiState, bridge: &mut UiBridge, now: f64) {
+        let lower = err.to_ascii_lowercase();
+        mic.privacy_denied = lower.contains("privacy") || lower.contains("denied");
+        mic.status = err.clone();
+        bridge
+            .buddy
+            .set_state(BuddyState::Error, Some("Mic blocked".into()), now);
+        bridge.last_answer = Some(err);
+    }
+
+    fn suggested_to_rect(suggested: (i32, i32, i32, i32)) -> Option<RECT> {
+        (suggested.2 > 0 && suggested.3 > 0).then_some(RECT {
+            left: suggested.0,
+            top: suggested.1,
+            right: suggested.0 + suggested.2,
+            bottom: suggested.1 + suggested.3,
+        })
+    }
+
+    fn build_popover_state(
+        session_status: &SessionStatus,
+        frame_label: Option<&str>,
+        bridge: &UiBridge,
+        popover_ask_text: &str,
+    ) -> PopoverVisualState {
+        let status_label = match session_status {
+            SessionStatus::Connecting => "Connecting to brain…".into(),
+            SessionStatus::Reconnecting(_) => "Reconnecting…".into(),
+            SessionStatus::Connected => frame_label.unwrap_or("Ready").into(),
+        };
+        PopoverVisualState {
+            status_label,
+            privacy_banner: Some(privacy_banner_text(&bridge.settings)),
+            ask_text: popover_ask_text.to_string(),
+            hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
+            live_on: bridge.live_active,
+            mode: bridge.settings.mode,
+            drive_consent: bridge.settings.drive_consent,
+            answer_text: bridge.last_answer.clone(),
+            active_task: bridge.tasks.active.clone(),
+            recent_tasks: bridge.tasks.recent(3).to_vec(),
         }
     }
 
-    fn probe_onboarding_permissions() -> [bool; 3] {
-        let wgc_ok = GraphicsCaptureSession::IsSupported().unwrap_or(false);
-        let (mic_ok, _) = probe_mic_status();
-        // UI Automation works for all standard-privilege desktop apps; elevated Admin apps are isolated by UIPI.
-        [wgc_ok, mic_ok, true]
+    fn over_command_bar_interactive(layout: &CommandBarLayout, x: f32, y: f32) -> bool {
+        layout.mic_btn.contains(x, y)
+            || layout.mode_badge.contains(x, y)
+            || layout.stop_btn.is_some_and(|r| r.contains(x, y))
+            || layout.expand_btn.contains(x, y)
+    }
+
+    fn over_popover_interactive(layout: &PopoverLayout, x: f32, y: f32) -> bool {
+        if layout.settings_btn.contains(x, y)
+            || layout.ask_mic_btn.contains(x, y)
+            || layout.live_switch.contains(x, y)
+            || layout.now_stop_btn.is_some_and(|r| r.contains(x, y))
+            || layout.footer_history.contains(x, y)
+            || layout.footer_settings.contains(x, y)
+            || layout.footer_quit.contains(x, y)
+            || layout.mode_segments.iter().any(|r| r.contains(x, y))
+        {
+            return true;
+        }
+        if let Some(card) = layout.answer_card {
+            let ans = PopoverAnswerHitAreas::from_card(card);
+            if ans.dismiss_btn.contains(x, y) || ans.copy_btn.contains(x, y) || ans.insert_btn.contains(x, y) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn over_settings_interactive(
+        hits: &SettingsHitAreas,
+        section: usize,
+        x: f32,
+        y: f32,
+        provider: ProviderId,
+        running_apps_len: usize,
+    ) -> bool {
+        let pane = &hits.pane;
+        if hits.nav_items.iter().any(|r| r.contains(x, y)) || pane.close_btn.contains(x, y) {
+            return true;
+        }
+        match section {
+            0 => {
+                pane.gen_mode_segments.iter().any(|r| r.contains(x, y))
+                    || pane.gen_speed_segments.iter().any(|r| r.contains(x, y))
+                    || pane.gen_show_buddy_toggle.contains(x, y)
+                    || pane.gen_follow_cursor_toggle.contains(x, y)
+                    || pane.gen_draw_enabled_toggle.contains(x, y)
+                    || pane.gen_draw_visible_toggle.contains(x, y)
+                    || pane.gen_autostart_toggle.contains(x, y)
+                    || pane.gen_rerun_onboarding_btn.contains(x, y)
+            }
+            1 => {
+                pane.voice_tts_toggle.contains(x, y)
+                    || pane.voice_tts_engine_segments.iter().any(|r| r.contains(x, y))
+                    || pane.voice_test_reply_btn.contains(x, y)
+                    || pane.voice_stt_engine_segments.iter().any(|r| r.contains(x, y))
+                    || pane.voice_allow_mic_btn.contains(x, y)
+                    || pane.voice_test_mic_btn.contains(x, y)
+                    || pane.voice_refresh_mic_btn.contains(x, y)
+            }
+            2 => {
+                pane.models_provider_pills.iter().any(|r| r.contains(x, y))
+                    || pane.models_name_apply_btn.contains(x, y)
+                    || (provider_cred_key(provider).is_some() && pane.models_save_key_btn.contains(x, y))
+            }
+            3 => {
+                pane.safety_drive_toggle.contains(x, y)
+                    || pane.safety_ask_toggle.contains(x, y)
+                    || pane.safety_countdown_minus.contains(x, y)
+                    || pane.safety_countdown_plus.contains(x, y)
+                    || pane.safety_tolerance_segments.iter().any(|r| r.contains(x, y))
+            }
+            4 => pane.shortcuts_check_btn.contains(x, y),
+            5 => {
+                pane.privacy_scope_segments.iter().any(|r| r.contains(x, y))
+                    || pane.privacy_refresh_apps_btn.contains(x, y)
+                    || pane.privacy_see_freefall_toggle.contains(x, y)
+                    || pane.privacy_remember_toggle.contains(x, y)
+                    || pane.privacy_clear_memory_btn.contains(x, y)
+                    || pane
+                        .privacy_app_rows
+                        .iter()
+                        .take(running_apps_len)
+                        .any(|r| r.contains(x, y))
+            }
+            _ => pane.about_check_updates_btn.contains(x, y),
+        }
+    }
+
+    fn over_onboarding_interactive(hits: &OnboardingHitAreas, x: f32, y: f32) -> bool {
+        hits.save_key_btn.contains(x, y)
+            || hits.disclosure_checkbox.contains(x, y)
+            || hits.onboarding_allow_mic_btn.contains(x, y)
+            || hits.onboarding_refresh_perms_btn.contains(x, y)
+            || hits.back_btn.contains(x, y)
+            || hits.skip_btn.contains(x, y)
+            || hits.primary_btn.contains(x, y)
+    }
+
+    fn over_history_interactive(
+        layout: &HistoryLayout,
+        tasks: &[TaskRecord],
+        query: &str,
+        now_epoch: i64,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if history_close_btn_rect(layout).contains(x, y)
+            || layout.replay_btn.contains(x, y)
+            || layout.copy_btn.contains(x, y)
+        {
+            return true;
+        }
+        history_list_rows(layout, tasks, query, now_epoch)
+            .iter()
+            .any(|(_, hit)| hit.rect.contains(x, y))
     }
 
     fn probe_hotkey_conflicts(settings: &AppSettings) -> String {
@@ -1140,7 +1327,7 @@ mod gui {
         let mut draw_panel = DrawPanel::create(None, bridge.settings.draw_visible)?;
         let mut command_bar = CommandBarWindow::create(bridge.settings.command_bar_pos, theme)?;
         let mut tray = TrayIcon::install(command_bar.hwnd(), &ctx, theme, false)?;
-        let mut popover = PopoverWindow::create(tray.anchor_rect(), theme)?;
+        let mut popover = PopoverWindow::create(tray.anchor_rect_dips(primary_monitor_dpi()), theme)?;
         let mut settings_dialog =
             ShellDialogWindow::create("Freefall Settings", SETTINGS_W as u32, SETTINGS_H as u32, theme, false)?;
         let mut history_dialog =
@@ -1183,6 +1370,7 @@ mod gui {
         let (session_to_ui_tx, session_to_ui_rx) = mpsc::channel::<SessionToUi>();
         let (confirm_reply_tx, confirm_reply_rx) = mpsc::channel::<(String, bool)>();
         let (update_tx, update_rx) = mpsc::channel::<String>();
+        let (mic_test_tx, mic_test_rx) = mpsc::channel::<Result<MicTestResult, String>>();
         let cancel_confirm = Arc::new(AtomicBool::new(false));
         let mut ask_before_acting = true;
 
@@ -1211,12 +1399,12 @@ mod gui {
         let mut dialog_focus = ActiveDialogFocus::None;
         let mut settings_section: usize = 0;
         let mut provider_key_saved = has_active_provider_key(bridge.settings.provider);
-        let (_, mut mic_status) = probe_mic_status();
+        let mut mic_state = MicUiState::default();
+        let mut ob_permissions = probe_onboarding_permissions(&mut mic_state);
         let mut hotkey_status = probe_hotkey_conflicts(&bridge.settings);
         let mut running_apps = probe_running_apps();
         let mut update_status = "Click Check for Updates to query signed GitHub releases.".to_string();
 
-        let mut ob_permissions = probe_onboarding_permissions();
         let mut onboarding_disclosure_accepted = false;
         let initial_ob_step = bridge
             .settings
@@ -1228,6 +1416,9 @@ mod gui {
 
         let mut session_status = SessionStatus::Connecting;
         let mut voice_out_level = 0.0_f32;
+        let mut settings_hover: Option<(f32, f32)> = None;
+        let mut onboarding_hover: Option<(f32, f32)> = None;
+        let mut overlay_has_content = true;
         let settings_hits = SettingsHitAreas::compute();
         let onboarding_hits = OnboardingHitAreas::compute();
 
@@ -1242,67 +1433,6 @@ mod gui {
                     if msg.message == WM_QUIT {
                         running = false;
                         break;
-                    }
-                    if msg.message == WM_TRAY_ICON {
-                        let event = (msg.lParam.0 & 0xFFFF) as u32;
-                        if event == WM_LBUTTONUP {
-                            popover.toggle();
-                        } else if event == WM_RBUTTONUP {
-                            let mut pt = POINT::default();
-                            let _ = GetCursorPos(&mut pt);
-                            if let Some(action) = tray.show_context_menu(
-                                pt,
-                                bridge.live_active,
-                                bridge.settings.mode,
-                                bridge.settings.drive_consent,
-                            ) {
-                                match action {
-                                    TrayMenuAction::OpenCommandBar => command_bar.toggle(),
-                                    TrayMenuAction::ToggleLive => {
-                                        bridge.live_active = !bridge.live_active;
-                                        if bridge.live_active {
-                                            if let Ok(acts) = voice.start_live(bridge.settings.tts_enabled) {
-                                                dispatch_voice_actions(acts, &ui_to_session);
-                                            }
-                                        } else {
-                                            let acts = voice.stop_live();
-                                            dispatch_voice_actions(acts, &ui_to_session);
-                                        }
-                                    }
-                                    TrayMenuAction::SetMode(m) => {
-                                        if m != Mode::Drive || bridge.settings.drive_consent {
-                                            bridge.settings.mode = m;
-                                            save_settings(&bridge.settings);
-                                            let _ = ui_to_session.send(UiToSession::SetMode {
-                                                mode: bridge.settings.mode,
-                                                drive_consent: bridge.settings.drive_consent,
-                                            });
-                                        }
-                                    }
-                                    TrayMenuAction::ClearDrawings => {
-                                        if let Some(ev) = draw_panel.handle_escape(&mut bridge.draw) {
-                                            let _ = ui_to_session.send(UiToSession::SendDrawEvent(ev.to_json()));
-                                        }
-                                    }
-                                    TrayMenuAction::OpenSettings => {
-                                        provider_key_saved = has_active_provider_key(bridge.settings.provider);
-                                        model_name_draft = bridge.settings.model.clone();
-                                        running_apps = probe_running_apps();
-                                        settings_dialog.show();
-                                    }
-                                    TrayMenuAction::OpenHistory => {
-                                        history_dialog.show();
-                                    }
-                                    TrayMenuAction::CheckUpdates => {
-                                        settings_section = 6; // About tab
-                                        update_status = "Checking for updates…".to_string();
-                                        spawn_update_check(update_tx.clone());
-                                        settings_dialog.show();
-                                    }
-                                    TrayMenuAction::Quit => running = false,
-                                }
-                            }
-                        }
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1321,6 +1451,32 @@ mod gui {
             // Drain async update check results.
             while let Ok(status_msg) = update_rx.try_recv() {
                 update_status = status_msg;
+            }
+
+            // Drain async "Test Mic" WASAPI probe results.
+            while let Ok(res) = mic_test_rx.try_recv() {
+                mic_state.testing = false;
+                match res {
+                    Ok(test) => {
+                        let peak = test.peak_rms.clamp(0.0, 1.0);
+                        mic_state.level_test = Some(peak);
+                        if test.all_silent || peak < 0.005 {
+                            mic_state.status =
+                                "All silent — check Windows Microphone Privacy (click Allow Microphone…)".to_string();
+                        } else {
+                            let pct = (peak * 100.0).round() as u32;
+                            mic_state.privacy_denied = false;
+                            mic_state.status =
+                                format!("Mic working! Peak level {pct}% ({} packets)", test.packet_count);
+                        }
+                    }
+                    Err(err) => {
+                        mic_state.level_test = None;
+                        let lower = err.to_ascii_lowercase();
+                        mic_state.privacy_denied = lower.contains("privacy") || lower.contains("denied");
+                        mic_state.status = err;
+                    }
+                }
             }
 
             // 1. Drain live events from the background Brain WebSocket session thread.
@@ -1415,12 +1571,13 @@ mod gui {
 
             // 3. Push-to-Talk hold/release edge detection (`Ctrl+Space`).
             match ptt_watcher.poll() {
-                PttTransition::Pressed => {
-                    if let Ok(acts) = voice.on_ptt_press() {
+                PttTransition::Pressed => match voice.on_ptt_press() {
+                    Ok(acts) => {
                         dispatch_voice_actions(acts, &ui_to_session);
                         bridge.buddy.set_state(BuddyState::Listening, None, now);
                     }
-                }
+                    Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
+                },
                 PttTransition::Released => {
                     let acts = voice.on_ptt_release();
                     dispatch_voice_actions(acts, &ui_to_session);
@@ -1431,7 +1588,7 @@ mod gui {
             let audio_actions = voice.poll_capture(dt as f32);
             dispatch_voice_actions(audio_actions, &ui_to_session);
 
-            // 4. Process CommandBarWindow interactive events.
+            // 4. Process CommandBarWindow + System Tray events.
             for ev in command_bar.drain_events() {
                 match ev {
                     ShellWindowEvent::LeftDown { x, y } => {
@@ -1441,9 +1598,14 @@ mod gui {
                                 let acts = voice.on_ptt_release();
                                 dispatch_voice_actions(acts, &ui_to_session);
                                 bridge.buddy.set_state(BuddyState::Thinking, None, now);
-                            } else if let Ok(acts) = voice.on_ptt_press() {
-                                dispatch_voice_actions(acts, &ui_to_session);
-                                bridge.buddy.set_state(BuddyState::Listening, None, now);
+                            } else {
+                                match voice.on_ptt_press() {
+                                    Ok(acts) => {
+                                        dispatch_voice_actions(acts, &ui_to_session);
+                                        bridge.buddy.set_state(BuddyState::Listening, None, now);
+                                    }
+                                    Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
+                                }
                             }
                         } else if layout.mode_badge.contains(x, y) {
                             bridge.settings.mode =
@@ -1460,12 +1622,108 @@ mod gui {
                             let _ = voice.stop_live();
                             let _ = ui_to_session.send(UiToSession::Stop);
                         } else if layout.expand_btn.contains(x, y) {
-                            popover.toggle();
+                            if popover.is_visible() {
+                                popover.hide();
+                            } else {
+                                let anchor = tray.anchor_rect_dips(popover.dpi());
+                                let pop_state = build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                                let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                                popover.show();
+                            }
                         } else if layout.input.contains(x, y) {
                             command_bar.focus();
                         } else {
                             command_bar.begin_drag();
                         }
+                    }
+                    ShellWindowEvent::MouseMove { x, y } => {
+                        let layout = command_bar.layout();
+                        set_hand_cursor(over_command_bar_interactive(&layout, x, y));
+                    }
+                    ShellWindowEvent::DpiChanged { dpi, .. } => {
+                        command_bar.handle_dpi_changed(dpi);
+                    }
+                    ShellWindowEvent::TrayLeftClick => {
+                        if popover.is_visible() {
+                            popover.hide();
+                        } else {
+                            let anchor = tray.anchor_rect_dips(popover.dpi());
+                            let pop_state = build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                            let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                            popover.show();
+                        }
+                    }
+                    ShellWindowEvent::TrayRightClick { x, y } => {
+                        if let Some(action) = tray.show_context_menu(
+                            POINT { x, y },
+                            bridge.live_active,
+                            bridge.settings.mode,
+                            bridge.settings.drive_consent,
+                        ) {
+                            match action {
+                                TrayMenuAction::TogglePopover => {
+                                    if popover.is_visible() {
+                                        popover.hide();
+                                    } else {
+                                        let anchor = tray.anchor_rect_dips(popover.dpi());
+                                        let pop_state =
+                                            build_popover_state(&session_status, None, &bridge, &popover_ask_text);
+                                        let _ = popover.render(&ctx, anchor, &pop_state, theme);
+                                        popover.show();
+                                    }
+                                }
+                                TrayMenuAction::OpenCommandBar => command_bar.toggle(),
+                                TrayMenuAction::ToggleLive => {
+                                    bridge.live_active = !bridge.live_active;
+                                    if bridge.live_active {
+                                        match voice.start_live(bridge.settings.tts_enabled) {
+                                            Ok(acts) => dispatch_voice_actions(acts, &ui_to_session),
+                                            Err(err) => {
+                                                bridge.live_active = false;
+                                                handle_mic_error(err, &mut mic_state, &mut bridge, now);
+                                            }
+                                        }
+                                    } else {
+                                        let acts = voice.stop_live();
+                                        dispatch_voice_actions(acts, &ui_to_session);
+                                    }
+                                }
+                                TrayMenuAction::SetMode(m) => {
+                                    if m != Mode::Drive || bridge.settings.drive_consent {
+                                        bridge.settings.mode = m;
+                                        save_settings(&bridge.settings);
+                                        let _ = ui_to_session.send(UiToSession::SetMode {
+                                            mode: bridge.settings.mode,
+                                            drive_consent: bridge.settings.drive_consent,
+                                        });
+                                    }
+                                }
+                                TrayMenuAction::ClearDrawings => {
+                                    if let Some(ev) = draw_panel.handle_escape(&mut bridge.draw) {
+                                        let _ = ui_to_session.send(UiToSession::SendDrawEvent(ev.to_json()));
+                                    }
+                                }
+                                TrayMenuAction::OpenSettings => {
+                                    provider_key_saved = has_active_provider_key(bridge.settings.provider);
+                                    model_name_draft = bridge.settings.model.clone();
+                                    running_apps = probe_running_apps();
+                                    settings_dialog.show();
+                                }
+                                TrayMenuAction::OpenHistory => {
+                                    history_dialog.show();
+                                }
+                                TrayMenuAction::CheckUpdates => {
+                                    settings_section = 6; // About tab
+                                    update_status = "Checking for updates…".to_string();
+                                    spawn_update_check(update_tx.clone());
+                                    settings_dialog.show();
+                                }
+                                TrayMenuAction::Quit => running = false,
+                            }
+                        }
+                    }
+                    ShellWindowEvent::TaskbarCreated => {
+                        let _ = tray.reinstall();
                     }
                     ShellWindowEvent::Char(ch) => match apply_text_char(&mut command_bar_text, ch) {
                         Some(true) => {
@@ -1511,17 +1769,26 @@ mod gui {
                                 let acts = voice.on_ptt_release();
                                 dispatch_voice_actions(acts, &ui_to_session);
                                 bridge.buddy.set_state(BuddyState::Thinking, None, now);
-                            } else if let Ok(acts) = voice.on_ptt_press() {
-                                dispatch_voice_actions(acts, &ui_to_session);
-                                bridge.buddy.set_state(BuddyState::Listening, None, now);
+                            } else {
+                                match voice.on_ptt_press() {
+                                    Ok(acts) => {
+                                        dispatch_voice_actions(acts, &ui_to_session);
+                                        bridge.buddy.set_state(BuddyState::Listening, None, now);
+                                    }
+                                    Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
+                                }
                             }
                         } else if layout.ask_field.contains(x, y) {
                             popover.focus();
                         } else if layout.live_switch.contains(x, y) {
                             bridge.live_active = !bridge.live_active;
                             if bridge.live_active {
-                                if let Ok(acts) = voice.start_live(bridge.settings.tts_enabled) {
-                                    dispatch_voice_actions(acts, &ui_to_session);
+                                match voice.start_live(bridge.settings.tts_enabled) {
+                                    Ok(acts) => dispatch_voice_actions(acts, &ui_to_session),
+                                    Err(err) => {
+                                        bridge.live_active = false;
+                                        handle_mic_error(err, &mut mic_state, &mut bridge, now);
+                                    }
                                 }
                             } else {
                                 let acts = voice.stop_live();
@@ -1573,6 +1840,12 @@ mod gui {
                             }
                         }
                     }
+                    ShellWindowEvent::MouseMove { x, y } => {
+                        set_hand_cursor(over_popover_interactive(popover.layout(), x, y));
+                    }
+                    ShellWindowEvent::DpiChanged { dpi, .. } => {
+                        popover.handle_dpi_changed(dpi);
+                    }
                     ShellWindowEvent::Char(ch) => match apply_text_char(&mut popover_ask_text, ch) {
                         Some(true) => {
                             let submitted = popover_ask_text.trim().to_string();
@@ -1594,7 +1867,11 @@ mod gui {
                         None => {}
                     },
                     ShellWindowEvent::CloseRequested => popover.hide(),
-                    ShellWindowEvent::KeyDown { .. } | ShellWindowEvent::Moved { .. } => {}
+                    ShellWindowEvent::KeyDown { .. }
+                    | ShellWindowEvent::Moved { .. }
+                    | ShellWindowEvent::TrayLeftClick
+                    | ShellWindowEvent::TrayRightClick { .. }
+                    | ShellWindowEvent::TaskbarCreated => {}
                 }
             }
 
@@ -1609,8 +1886,7 @@ mod gui {
                                 settings_section = i;
                                 dialog_focus = ActiveDialogFocus::None;
                                 if i == 1 {
-                                    let (_, st) = probe_mic_status();
-                                    mic_status = st;
+                                    refresh_mic_state(&mut mic_state, &mut ob_permissions);
                                 } else if i == 2 {
                                     provider_key_saved = has_active_provider_key(bridge.settings.provider);
                                     model_name_draft = bridge.settings.model.clone();
@@ -1626,6 +1902,7 @@ mod gui {
                         }
                         if pane.close_btn.contains(x, y) {
                             dialog_focus = ActiveDialogFocus::None;
+                            settings_hover = None;
                             settings_dialog.hide();
                             continue;
                         }
@@ -1684,7 +1961,7 @@ mod gui {
                                 } else if pane.gen_rerun_onboarding_btn.contains(x, y) {
                                     onboarding_flow = OnboardingFlow::new(OnboardingStep::Agent);
                                     onboarding_disclosure_accepted = false;
-                                    ob_permissions = probe_onboarding_permissions();
+                                    ob_permissions = probe_onboarding_permissions(&mut mic_state);
                                     bridge.settings.onboarding_step = Some(OnboardingStep::Agent.key().to_string());
                                     save_settings(&bridge.settings);
                                     settings_dialog.hide();
@@ -1723,9 +2000,30 @@ mod gui {
                                     bridge.settings.stt_model = "whisper-local".to_string();
                                     save_settings(&bridge.settings);
                                     send_session_config(&bridge.settings, ask_before_acting, true, &ui_to_session);
+                                } else if pane.voice_allow_mic_btn.contains(x, y) {
+                                    match open_microphone_privacy_settings() {
+                                        Ok(()) => {
+                                            mic_state.status =
+                                                "Opened Windows Microphone Privacy Settings — click Refresh after enabling"
+                                                    .to_string();
+                                        }
+                                        Err(err) => {
+                                            mic_state.status = err;
+                                        }
+                                    }
+                                } else if pane.voice_test_mic_btn.contains(x, y) {
+                                    if !mic_state.testing {
+                                        mic_state.testing = true;
+                                        mic_state.level_test = Some(0.0);
+                                        mic_state.status = "Listening to mic (1.5s)…".to_string();
+                                        let tx = mic_test_tx.clone();
+                                        thread::spawn(move || {
+                                            let res = sample_microphone_peak_rms(None, Duration::from_millis(1500));
+                                            let _ = tx.send(res);
+                                        });
+                                    }
                                 } else if pane.voice_refresh_mic_btn.contains(x, y) {
-                                    let (_, st) = probe_mic_status();
-                                    mic_status = st;
+                                    refresh_mic_state(&mut mic_state, &mut ob_permissions);
                                 }
                             }
                             // Tab 2: Models
@@ -1876,6 +2174,20 @@ mod gui {
                             }
                         }
                     }
+                    ShellWindowEvent::MouseMove { x, y } => {
+                        settings_hover = Some((x, y));
+                        set_hand_cursor(over_settings_interactive(
+                            &settings_hits,
+                            settings_section,
+                            x,
+                            y,
+                            bridge.settings.provider,
+                            running_apps.len(),
+                        ));
+                    }
+                    ShellWindowEvent::DpiChanged { dpi, suggested } => {
+                        settings_dialog.handle_dpi_changed(dpi, suggested_to_rect(suggested));
+                    }
                     ShellWindowEvent::Char(ch) => {
                         if dialog_focus == ActiveDialogFocus::SettingsModel {
                             match apply_text_char(&mut model_name_draft, ch) {
@@ -1924,9 +2236,14 @@ mod gui {
                     }
                     ShellWindowEvent::CloseRequested => {
                         dialog_focus = ActiveDialogFocus::None;
+                        settings_hover = None;
                         settings_dialog.hide();
                     }
-                    ShellWindowEvent::KeyDown { .. } | ShellWindowEvent::Moved { .. } => {}
+                    ShellWindowEvent::KeyDown { .. }
+                    | ShellWindowEvent::Moved { .. }
+                    | ShellWindowEvent::TrayLeftClick
+                    | ShellWindowEvent::TrayRightClick { .. }
+                    | ShellWindowEvent::TaskbarCreated => {}
                 }
             }
 
@@ -1970,6 +2287,19 @@ mod gui {
                             }
                         }
                     }
+                    ShellWindowEvent::MouseMove { x, y } => {
+                        set_hand_cursor(over_history_interactive(
+                            &h_layout,
+                            &history_tasks,
+                            &history_search_query,
+                            now_epoch,
+                            x,
+                            y,
+                        ));
+                    }
+                    ShellWindowEvent::DpiChanged { dpi, suggested } => {
+                        history_dialog.handle_dpi_changed(dpi, suggested_to_rect(suggested));
+                    }
                     ShellWindowEvent::Char(ch) => {
                         if dialog_focus == ActiveDialogFocus::HistorySearch {
                             match apply_text_char(&mut history_search_query, ch) {
@@ -1992,7 +2322,11 @@ mod gui {
                         dialog_focus = ActiveDialogFocus::None;
                         history_dialog.hide();
                     }
-                    ShellWindowEvent::KeyDown { .. } | ShellWindowEvent::Moved { .. } => {}
+                    ShellWindowEvent::KeyDown { .. }
+                    | ShellWindowEvent::Moved { .. }
+                    | ShellWindowEvent::TrayLeftClick
+                    | ShellWindowEvent::TrayRightClick { .. }
+                    | ShellWindowEvent::TaskbarCreated => {}
                 }
             }
 
@@ -2016,6 +2350,19 @@ mod gui {
                             );
                         } else if onboarding_hits.disclosure_checkbox.contains(x, y) {
                             onboarding_disclosure_accepted = !onboarding_disclosure_accepted;
+                        } else if onboarding_hits.onboarding_allow_mic_btn.contains(x, y) {
+                            match open_microphone_privacy_settings() {
+                                Ok(()) => {
+                                    mic_state.status =
+                                        "Opened Windows Microphone Privacy Settings — click Refresh after enabling"
+                                            .to_string();
+                                }
+                                Err(err) => {
+                                    mic_state.status = err;
+                                }
+                            }
+                        } else if onboarding_hits.onboarding_refresh_perms_btn.contains(x, y) {
+                            ob_permissions = probe_onboarding_permissions(&mut mic_state);
                         } else if onboarding_hits.back_btn.contains(x, y) {
                             onboarding_flow.back();
                             bridge.settings.onboarding_step = Some(onboarding_flow.step().key().to_string());
@@ -2036,7 +2383,7 @@ mod gui {
                                     &ui_to_session,
                                 );
                             }
-                            ob_permissions = probe_onboarding_permissions();
+                            ob_permissions = probe_onboarding_permissions(&mut mic_state);
                             let updated_facts = OnboardingFacts::new(
                                 onboarding_disclosure_accepted,
                                 ob_permissions[0] && ob_permissions[1] && ob_permissions[2],
@@ -2045,6 +2392,7 @@ mod gui {
                                 if onboarding_flow.is_finished() {
                                     bridge.settings.onboarding_step = None;
                                     dialog_focus = ActiveDialogFocus::None;
+                                    onboarding_hover = None;
                                     onboarding_dialog.hide();
                                 } else {
                                     bridge.settings.onboarding_step = Some(onboarding_flow.step().key().to_string());
@@ -2052,6 +2400,13 @@ mod gui {
                                 save_settings(&bridge.settings);
                             }
                         }
+                    }
+                    ShellWindowEvent::MouseMove { x, y } => {
+                        onboarding_hover = Some((x, y));
+                        set_hand_cursor(over_onboarding_interactive(&onboarding_hits, x, y));
+                    }
+                    ShellWindowEvent::DpiChanged { dpi, suggested } => {
+                        onboarding_dialog.handle_dpi_changed(dpi, suggested_to_rect(suggested));
                     }
                     ShellWindowEvent::Char(ch) => match apply_text_char(&mut api_key_draft, ch) {
                         Some(true) => {
@@ -2083,21 +2438,23 @@ mod gui {
                         }
                         save_settings(&bridge.settings);
                         dialog_focus = ActiveDialogFocus::None;
+                        onboarding_hover = None;
                         onboarding_dialog.hide();
                     }
-                    ShellWindowEvent::KeyDown { .. } | ShellWindowEvent::Moved { .. } => {}
+                    ShellWindowEvent::KeyDown { .. }
+                    | ShellWindowEvent::Moved { .. }
+                    | ShellWindowEvent::TrayLeftClick
+                    | ShellWindowEvent::TrayRightClick { .. }
+                    | ShellWindowEvent::TaskbarCreated => {}
                 }
             }
 
             // 9. Process OverlayPanel click & key events (preserving ConfirmPill security invariants).
-            let overlay_origin = overlay.bounds();
             for ev in overlay.drain_events() {
                 match ev {
                     OverlayWindowEvent::LeftDown { x, y, extra_info } => {
-                        let sx = x + overlay_origin.x;
-                        let sy = y + overlay_origin.y;
                         if let Some(action) =
-                            overlay.handle_click_with_extra(sx, sy, extra_info, &mut bridge.buddy, now, false)
+                            overlay.handle_click_with_extra(x, y, extra_info, &mut bridge.buddy, now, false)
                         {
                             match action {
                                 OverlayAction::ConfirmApproved(id) => {
@@ -2132,22 +2489,20 @@ mod gui {
 
             // 10. Process DrawPanel click & Esc events and forward `draw.event` payloads to the brain (§1.9).
             let draw_origin = draw_panel.bounds();
+            let draw_scale = dpi_scale(draw_panel.dpi());
             for ev in draw_panel.drain_events() {
                 match ev {
                     DrawWindowEvent::LeftDown { x, y } => {
-                        if let Some(payload) = draw_panel.handle_left_click(
-                            &mut bridge.draw,
-                            f64::from(x + draw_origin.x),
-                            f64::from(y + draw_origin.y),
-                            now,
-                        ) {
+                        if let Some(payload) =
+                            draw_panel.handle_left_click(&mut bridge.draw, f64::from(x), f64::from(y), now)
+                        {
                             let _ = ui_to_session.send(UiToSession::SendDrawEvent(payload.to_json()));
                         }
                     }
                     DrawWindowEvent::RightDown { x, y } => {
                         let pt = POINT {
-                            x: (x + draw_origin.x) as i32,
-                            y: (y + draw_origin.y) as i32,
+                            x: (x * draw_scale + draw_origin.x).round() as i32,
+                            y: (y * draw_scale + draw_origin.y).round() as i32,
                         };
                         for payload in draw_panel.show_context_menu(&mut bridge.draw, pt, now) {
                             let _ = ui_to_session.send(UiToSession::SendDrawEvent(payload.to_json()));
@@ -2162,26 +2517,44 @@ mod gui {
                 }
             }
 
-            // 11. Update pointer position for cursor-following and dynamic hit-testing.
+            // 11. Update pointer position (in DIPs) for optional cursor-following and dynamic hit-testing.
             let mut cursor = POINT::default();
             // SAFETY: queries current screen pointer coordinates.
             unsafe {
                 let _ = GetCursorPos(&mut cursor);
             }
             let effective_audio_level = voice.active_level().max(voice_out_level);
-            bridge
-                .buddy
-                .set_cursor(Point2D::new(f64::from(cursor.x), f64::from(cursor.y)));
+            let ov_scale = dpi_scale(overlay.dpi());
+            let ov_origin = overlay.bounds();
+            let cursor_ov_x = (cursor.x as f32 - ov_origin.x) / ov_scale;
+            let cursor_ov_y = (cursor.y as f32 - ov_origin.y) / ov_scale;
+            if bridge.settings.follow_cursor {
+                bridge
+                    .buddy
+                    .set_cursor(Point2D::new(f64::from(cursor_ov_x), f64::from(cursor_ov_y)));
+            }
             bridge.buddy.tick(now, dt, f64::from(effective_audio_level));
             bridge.draw.prune_expired(now);
 
-            overlay.update_hit_test(cursor.x as f32, cursor.y as f32, &mut bridge.buddy, now);
-            draw_panel.update_hover(&bridge.draw, f64::from(cursor.x), f64::from(cursor.y), now);
+            overlay.update_hit_test(cursor_ov_x, cursor_ov_y, &mut bridge.buddy, now);
+            let cursor_dp_x = f64::from((cursor.x as f32 - draw_origin.x) / draw_scale);
+            let cursor_dp_y = f64::from((cursor.y as f32 - draw_origin.y) / draw_scale);
+            draw_panel.update_hover(&bridge.draw, cursor_dp_x, cursor_dp_y, now);
 
-            let frame = bridge.buddy.frame(now, f64::from(overlay.bounds().w));
+            let frame = bridge.buddy.frame(now, f64::from(overlay.bounds_dips().w));
             let is_active = !matches!(frame.state, BuddyState::Idle);
             let _ = tray.set_active(&ctx, theme, is_active);
-            let _ = overlay.render(&ctx, &frame, theme);
+
+            let wants_overlay =
+                frame.visible || frame.confirm.is_some() || frame.label_text.is_some() || frame.bubble.is_some();
+            if wants_overlay {
+                let _ = overlay.render(&ctx, &frame, theme);
+                overlay_has_content = true;
+            } else if overlay_has_content {
+                // Clear layered overlay alpha to 0 once so nothing floats beside the user's cursor while idle.
+                let _ = overlay.render(&ctx, &frame, theme);
+                overlay_has_content = false;
+            }
             let _ = draw_panel.render(&ctx, &bridge.draw, now, theme);
 
             if command_bar.is_visible() {
@@ -2197,24 +2570,10 @@ mod gui {
             }
 
             if popover.is_visible() {
-                let status_label = match &session_status {
-                    SessionStatus::Connecting => "Connecting to brain…".into(),
-                    SessionStatus::Reconnecting(_) => "Reconnecting…".into(),
-                    SessionStatus::Connected => frame.label_text.clone().unwrap_or_else(|| "Ready".into()),
-                };
-                let pop_state = PopoverVisualState {
-                    status_label,
-                    privacy_banner: Some(privacy_banner_text(&bridge.settings)),
-                    ask_text: popover_ask_text.clone(),
-                    hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
-                    live_on: bridge.live_active,
-                    mode: bridge.settings.mode,
-                    drive_consent: bridge.settings.drive_consent,
-                    answer_text: bridge.last_answer.clone(),
-                    active_task: bridge.tasks.active.clone(),
-                    recent_tasks: bridge.tasks.recent(3).to_vec(),
-                };
-                let _ = popover.render(&ctx, tray.anchor_rect(), &pop_state, theme);
+                let pop_state =
+                    build_popover_state(&session_status, frame.label_text.as_deref(), &bridge, &popover_ask_text);
+                let anchor = tray.anchor_rect_dips(popover.dpi());
+                let _ = popover.render(&ctx, anchor, &pop_state, theme);
             }
 
             if settings_dialog.is_visible() {
@@ -2223,7 +2582,12 @@ mod gui {
                     settings: bridge.settings.clone(),
                     provider_key_saved,
                     ask_before_acting,
-                    mic_status: mic_status.clone(),
+                    mic_status: mic_state.status.clone(),
+                    mic_privacy_denied: mic_state.privacy_denied,
+                    mic_level_test: mic_state.level_test,
+                    mic_check_counter: mic_state.check_counter,
+                    mic_devices: mic_state.devices.clone(),
+                    selected_mic_name: mic_state.selected_name.clone(),
                     hotkey_status: hotkey_status.clone(),
                     running_apps: running_apps.clone(),
                     update_status: update_status.clone(),
@@ -2231,6 +2595,7 @@ mod gui {
                     model_focused: dialog_focus == ActiveDialogFocus::SettingsModel,
                     key_draft: api_key_draft.clone(),
                     key_focused: dialog_focus == ActiveDialogFocus::SettingsKey,
+                    hovered_point: settings_hover,
                 };
                 let _ = settings_dialog.render_settings(&ctx, &st_state, theme);
             }
@@ -2268,11 +2633,13 @@ mod gui {
                     provider_key_target: key_target,
                     has_saved_key: provider_key_saved,
                     permissions: ob_permissions,
+                    mic_detail: mic_state.status.clone(),
                     hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
                     disclosure_accepted: onboarding_disclosure_accepted,
                     can_go_back: onboarding_flow.can_go_back(),
                     can_skip: onboarding_flow.can_skip(),
                     primary_label,
+                    hovered_point: onboarding_hover,
                 };
                 let _ = onboarding_dialog.render_onboarding_interactive(
                     &ctx,

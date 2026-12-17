@@ -95,9 +95,55 @@ pub enum CaptureScopeSetting {
     PrivateApp(String),
 }
 
+/// Current persisted settings schema version.
+/// Version 1 migrates legacy `follow_cursor: true` installs to `false` once.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// DPI scale factor relative to Windows 96 DPI baseline (`>= 1.0`).
+pub fn dpi_scale(dpi: f32) -> f32 {
+    (dpi / crate::ui::theme::BASE_DPI).max(1.0)
+}
+
+/// Converts logical DIPs to rounded physical pixels at `dpi`.
+pub fn scale_dip_to_px(dip: f32, dpi: f32) -> i32 {
+    (dip * dpi_scale(dpi)).round() as i32
+}
+
+/// Converts physical pixels to logical DIPs at `dpi`.
+pub fn px_to_dip(px: f32, dpi: f32) -> f32 {
+    px / dpi_scale(dpi)
+}
+
+/// High-level System Tray click classification for `NOTIFYICON_VERSION_4` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickKind {
+    Left,
+    Right,
+}
+
+/// Classifies the `lparam` of a `WM_TRAY_ICON` message under `NOTIFYICON_VERSION_4`.
+///
+/// Under `NOTIFYICON_VERSION_4`, a single left-click delivers both `WM_LBUTTONUP` (`0x0202`)
+/// and `NIN_SELECT` (`0x0400`), and a single right-click delivers both `WM_RBUTTONUP` (`0x0205`)
+/// and `WM_CONTEXTMENU` (`0x007B`). Matching only the v4 semantic events guarantees 1 click = 1 action
+/// with zero double-toggle.
+pub fn classify_tray_event(lparam: isize) -> Option<TrayClickKind> {
+    const NIN_SELECT: u32 = 0x0400;
+    const NIN_KEYSELECT: u32 = 0x0401;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+
+    let event = (lparam & 0xFFFF) as u32;
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => Some(TrayClickKind::Left),
+        WM_CONTEXTMENU => Some(TrayClickKind::Right),
+        _ => None,
+    }
+}
+
 /// Persisted Windows application settings (`%LOCALAPPDATA%\Freefall\settings.json`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
+    pub settings_version: u32,
     pub mode: Mode,
     pub drive_consent: bool,
     pub speed: FlightSpeed,
@@ -133,11 +179,12 @@ impl Default for AppSettings {
     fn default() -> Self {
         let preset = ProviderId::OpenAi.preset();
         Self {
+            settings_version: SETTINGS_VERSION,
             mode: Mode::DryRun,
             drive_consent: false,
             speed: FlightSpeed::Normal,
             show_buddy: true,
-            follow_cursor: true,
+            follow_cursor: false,
             draw_enabled: true,
             draw_visible: true,
             let_model_see_freefall: false,
@@ -175,6 +222,7 @@ impl AppSettings {
         };
         let bar_pos = self.command_bar_pos.map(|(x, y)| json!([x, y]));
         let val = json!({
+            "settings_version": self.settings_version,
             "mode": self.mode.as_str(),
             "drive_consent": self.drive_consent,
             "speed": self.speed.as_str(),
@@ -212,6 +260,7 @@ impl AppSettings {
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         let v: Value = serde_json::from_str(raw).map_err(|e| format!("invalid settings json: {e}"))?;
         let mut s = Self::default();
+        let loaded_version = v.get("settings_version").and_then(Value::as_u64).unwrap_or(0) as u32;
 
         if let Some(m) = v.get("mode").and_then(Value::as_str).and_then(Mode::parse) {
             s.mode = m;
@@ -231,6 +280,13 @@ impl AppSettings {
         }
         if let Some(b) = v.get("follow_cursor").and_then(Value::as_bool) {
             s.follow_cursor = b;
+        }
+        // One-time migration from pre-v1 installs: disable idle cursor-following by default.
+        if loaded_version < 1 {
+            s.follow_cursor = false;
+            s.settings_version = SETTINGS_VERSION;
+        } else {
+            s.settings_version = loaded_version;
         }
         if let Some(b) = v.get("draw_enabled").and_then(Value::as_bool) {
             s.draw_enabled = b;

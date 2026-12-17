@@ -4,38 +4,59 @@
 //! OS-neutral [`crate::voice`]; this module is thin Win32/WASAPI/WinRT FFI.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Media::SpeechSynthesis::SpeechSynthesizer;
 use windows::Storage::Streams::{DataReader, IRandomAccessStream, InputStreamOptions};
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient,
     IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
-use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w};
 
 use crate::voice::{
     self, AudioCaptureBackend, AudioDeviceInfo, AudioFormat, AudioPlaybackBackend, LocalTtsBackend, MicAccessStatus,
-    SampleFormat,
+    MicPrivacyPolicy, MicProbeReport, MicTestResult, SampleFormat,
 };
 
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+/// `PKEY_Device_FriendlyName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 14).
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
 /// `Windows.Foundation.IAsyncInfo` IID (`{00000036-0000-0000-C000-000000000046}`).
 const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
 /// 100 ms buffer in 100-nanosecond REFERENCE_TIME units.
 const BUFFER_DURATION_HNS: i64 = 1_000_000;
+
+const CONSENT_STORE_MIC_HKLM: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+const CONSENT_STORE_MIC_HKCU: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+const CONSENT_STORE_MIC_NONPACKAGED_HKCU: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
+
+const MIC_PRIVACY_BLOCKED_ERR: &str =
+    "Microphone access is blocked in Windows Privacy Settings. Click 'Allow Microphone' in Settings > Voice.";
 
 struct ComGuard(bool);
 
@@ -56,6 +77,104 @@ impl Drop for ComGuard {
     }
 }
 
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut size: u32 = 0;
+    // SAFETY: query required byte count with valid null-terminated UTF-16 strings.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    // SAFETY: buffer is sized to `size` bytes as reported by RegGetValueW.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Query Windows 10/11 CapabilityAccessManager ConsentStore registry keys to determine
+/// whether desktop apps are permitted to access the microphone.
+pub fn check_mic_privacy_policy() -> MicPrivacyPolicy {
+    let hklm = read_reg_sz(HKEY_LOCAL_MACHINE, CONSENT_STORE_MIC_HKLM, "Value");
+    if voice::parse_consent_store_value(hklm.as_deref()) == MicPrivacyPolicy::DeniedByUser {
+        return MicPrivacyPolicy::DeniedByPolicy;
+    }
+
+    let hkcu = read_reg_sz(HKEY_CURRENT_USER, CONSENT_STORE_MIC_HKCU, "Value");
+    if voice::parse_consent_store_value(hkcu.as_deref()) == MicPrivacyPolicy::DeniedByUser {
+        return MicPrivacyPolicy::DeniedByUser;
+    }
+
+    let non_packaged = read_reg_sz(HKEY_CURRENT_USER, CONSENT_STORE_MIC_NONPACKAGED_HKCU, "Value");
+    if voice::parse_consent_store_value(non_packaged.as_deref()) == MicPrivacyPolicy::DeniedByUser {
+        return MicPrivacyPolicy::DeniedByUser;
+    }
+
+    if matches!(
+        voice::parse_consent_store_value(non_packaged.as_deref()),
+        MicPrivacyPolicy::Allowed
+    ) || matches!(
+        voice::parse_consent_store_value(hkcu.as_deref()),
+        MicPrivacyPolicy::Allowed
+    ) || matches!(
+        voice::parse_consent_store_value(hklm.as_deref()),
+        MicPrivacyPolicy::Allowed
+    ) {
+        MicPrivacyPolicy::Allowed
+    } else {
+        MicPrivacyPolicy::Unknown
+    }
+}
+
+/// Open Windows Settings directly to Microphone Privacy (`ms-settings:privacy-microphone`),
+/// falling back to `ms-settings:sound` if the primary URI fails.
+pub fn open_microphone_privacy_settings() -> Result<(), String> {
+    let primary = to_wide_null(voice::WINDOWS_MIC_PRIVACY_URI);
+    // SAFETY: valid null-terminated UTF-16 strings; ShellExecuteW returns > 32 on success.
+    let res = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(primary.as_ptr()), None, None, SW_SHOWNORMAL) };
+    if (res.0 as isize) > 32 {
+        return Ok(());
+    }
+    // SAFETY: fallback to Sound settings if privacy-microphone URI failed.
+    let fallback = unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:sound"), None, None, SW_SHOWNORMAL) };
+    if (fallback.0 as isize) > 32 {
+        return Ok(());
+    }
+    Err(format!(
+        "failed to open Windows microphone privacy settings (ShellExecuteW {})",
+        res.0 as isize
+    ))
+}
+
 /// SAFETY: `ptr` must be a valid pointer returned by `IAudioClient::GetMixFormat`.
 unsafe fn parse_mix_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, String> {
     if ptr.is_null() {
@@ -69,6 +188,8 @@ unsafe fn parse_mix_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, Stri
     let bits = wf.wBitsPerSample;
     let format = match format_tag {
         t if t == WAVE_FORMAT_PCM as u16 && bits == 16 => SampleFormat::Int16,
+        t if t == WAVE_FORMAT_PCM as u16 && bits == 24 => SampleFormat::Int24,
+        t if t == WAVE_FORMAT_PCM as u16 && bits == 32 => SampleFormat::Int32,
         WAVE_FORMAT_IEEE_FLOAT_TAG if bits == 32 => SampleFormat::Float32,
         WAVE_FORMAT_EXTENSIBLE_TAG => {
             // SAFETY: WAVE_FORMAT_EXTENSIBLE guarantees the full struct is present.
@@ -78,6 +199,10 @@ unsafe fn parse_mix_format(ptr: *const WAVEFORMATEX) -> Result<AudioFormat, Stri
                 SampleFormat::Float32
             } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
                 SampleFormat::Int16
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+                SampleFormat::Int24
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+                SampleFormat::Int32
             } else {
                 return Err(format!("WASAPI: unsupported extensible format ({bits} bits)"));
             }
@@ -103,29 +228,141 @@ fn device_id_string(device: &IMMDevice) -> Result<String, String> {
     }
 }
 
-fn device_friendly_name(index: u32, is_default: bool, id: &str) -> String {
+fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
+    // SAFETY: reads PKEY_Device_FriendlyName from the device's read-only property store.
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let prop = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
+        let name = prop.to_string();
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
+fn device_friendly_name(device: &IMMDevice, index: u32, is_default: bool) -> String {
+    if let Some(name) = read_device_friendly_name(device) {
+        return name;
+    }
     if is_default {
         "Default Microphone".to_string()
-    } else if id.is_empty() {
-        format!("Microphone {}", index + 1)
     } else {
-        format!("Microphone {} ({id})", index + 1)
+        format!("Microphone {}", index + 1)
+    }
+}
+
+fn default_capture_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice, windows::core::Error> {
+    // SAFETY: COM calls on a valid IMMDeviceEnumerator; fall back from eConsole to eCommunications.
+    unsafe {
+        enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
     }
 }
 
 fn open_capture_device(enumerator: &IMMDeviceEnumerator, device_id: Option<&str>) -> Result<IMMDevice, String> {
     // SAFETY: COM calls on a valid IMMDeviceEnumerator.
     unsafe {
-        if let Some(id) = device_id {
+        if let Some(id) = device_id.filter(|s| !s.is_empty()) {
             let wide = HSTRING::from(id);
             if let Ok(dev) = enumerator.GetDevice(&wide) {
                 return Ok(dev);
             }
         }
-        enumerator
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .map_err(|e| format!("WASAPI default capture device: {e}"))
+        default_capture_device(enumerator).map_err(|e| format!("WASAPI default capture device: {e}"))
     }
+}
+
+enum CaptureInitError {
+    AccessDenied,
+    Other(String),
+}
+
+impl CaptureInitError {
+    fn into_string(self) -> String {
+        match self {
+            Self::AccessDenied => MIC_PRIVACY_BLOCKED_ERR.to_string(),
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+/// Activate and initialize a WASAPI capture `IAudioClient` in shared mode.
+/// If the device's native mix format is unsupported or fails `Initialize`, retries with
+/// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`
+/// requesting 24 kHz mono 16-bit PCM directly.
+unsafe fn activate_and_init_capture_client(
+    device: &IMMDevice,
+) -> Result<(IAudioClient, AudioFormat), CaptureInitError> {
+    // SAFETY: caller ensures COM is initialized on the current thread.
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            CaptureInitError::AccessDenied
+        } else {
+            CaptureInitError::Other(format!("WASAPI Activate capture: {e}"))
+        }
+    })?;
+
+    let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            CaptureInitError::AccessDenied
+        } else {
+            CaptureInitError::Other(format!("WASAPI GetMixFormat: {e}"))
+        }
+    })?;
+
+    let parsed = unsafe { parse_mix_format(mix_ptr) };
+    if let Ok(fmt) = parsed {
+        let init_res = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None) };
+        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+        match init_res {
+            Ok(()) => return Ok((client, fmt)),
+            Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
+            Err(_) => {
+                // Fall through to AUTOCONVERTPCM retry on a fresh IAudioClient.
+            }
+        }
+    } else {
+        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+    }
+    drop(client);
+
+    // Retry with WASAPI automatic PCM format conversion to 24 kHz mono PCM16LE.
+    let fallback_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            CaptureInitError::AccessDenied
+        } else {
+            CaptureInitError::Other(format!("WASAPI Activate capture fallback: {e}"))
+        }
+    })?;
+    let fallback_wf = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: voice::CHANNELS,
+        nSamplesPerSec: voice::SAMPLE_RATE,
+        nAvgBytesPerSec: voice::SAMPLE_RATE * (voice::CHANNELS as u32) * 2,
+        nBlockAlign: voice::CHANNELS * 2,
+        wBitsPerSample: voice::BITS_PER_SAMPLE,
+        cbSize: 0,
+    };
+    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    unsafe {
+        fallback_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            BUFFER_DURATION_HNS,
+            0,
+            &fallback_wf,
+            None,
+        )
+    }
+    .map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            CaptureInitError::AccessDenied
+        } else {
+            CaptureInitError::Other(format!("WASAPI capture Initialize: {e}"))
+        }
+    })?;
+
+    Ok((fallback_client, AudioFormat::PROTOCOL_PCM16))
 }
 
 /// Enumerate active Windows audio capture endpoints (microphones) for Onboarding & Settings.
@@ -135,8 +372,7 @@ pub fn list_capture_devices() -> Result<Vec<AudioDeviceInfo>, String> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("WASAPI enumerator: {e}"))?;
-        let default_id = enumerator
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
+        let default_id = default_capture_device(&enumerator)
             .ok()
             .and_then(|d| device_id_string(&d).ok());
         let collection = enumerator
@@ -148,56 +384,196 @@ pub fn list_capture_devices() -> Result<Vec<AudioDeviceInfo>, String> {
             let Ok(dev) = collection.Item(i) else { continue };
             let Ok(id) = device_id_string(&dev) else { continue };
             let is_default = default_id.as_deref() == Some(id.as_str());
-            let name = device_friendly_name(i, is_default, &id);
+            let name = device_friendly_name(&dev, i, is_default);
             devices.push(AudioDeviceInfo { id, name, is_default });
         }
         Ok(devices)
     }
 }
 
-/// Probe microphone availability and Windows privacy permission without starting capture.
-pub fn check_microphone_access() -> MicAccessStatus {
+/// Rich microphone probe combining Windows Privacy ConsentStore policy, active device
+/// count, default device friendly name, and WASAPI capture initialization check.
+pub fn probe_microphone_detail() -> MicProbeReport {
+    let privacy = check_mic_privacy_policy();
     let _com = ComGuard::init();
-    // SAFETY: probes default capture device activation to distinguish Denied vs Unavailable.
+
+    // SAFETY: queries WASAPI device enumeration and default endpoint activation.
     unsafe {
         let enumerator: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             Ok(e) => e,
-            Err(e) => return MicAccessStatus::Unavailable(format!("WASAPI enumerator: {e}")),
+            Err(e) => {
+                let status = if matches!(
+                    privacy,
+                    MicPrivacyPolicy::DeniedByUser | MicPrivacyPolicy::DeniedByPolicy
+                ) {
+                    MicAccessStatus::Denied
+                } else {
+                    MicAccessStatus::Unavailable(format!("WASAPI enumerator: {e}"))
+                };
+                let summary = voice::format_mic_probe_summary(&status, &privacy, None, 0, None);
+                return MicProbeReport {
+                    status,
+                    privacy,
+                    default_device_name: None,
+                    device_count: 0,
+                    summary,
+                };
+            }
         };
-        let device = match enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+
+        let device_count = enumerator
+            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            .and_then(|c| c.GetCount())
+            .unwrap_or(0) as usize;
+
+        let default_dev = default_capture_device(&enumerator);
+        let default_device_name = default_dev
+            .as_ref()
+            .ok()
+            .and_then(read_device_friendly_name)
+            .or_else(|| default_dev.is_ok().then(|| "Default Microphone".to_string()));
+
+        if matches!(
+            privacy,
+            MicPrivacyPolicy::DeniedByUser | MicPrivacyPolicy::DeniedByPolicy
+        ) {
+            let status = MicAccessStatus::Denied;
+            let summary =
+                voice::format_mic_probe_summary(&status, &privacy, default_device_name.as_deref(), device_count, None);
+            return MicProbeReport {
+                status,
+                privacy,
+                default_device_name,
+                device_count,
+                summary,
+            };
+        }
+
+        let device = match default_dev {
             Ok(d) => d,
             Err(e) => {
-                if e.code() == E_ACCESSDENIED {
-                    return MicAccessStatus::Denied;
-                }
-                return MicAccessStatus::Unavailable(format!("no default microphone: {e}"));
+                let status = if e.code() == E_ACCESSDENIED {
+                    MicAccessStatus::Denied
+                } else {
+                    MicAccessStatus::Unavailable(format!("no default microphone: {e}"))
+                };
+                let summary = voice::format_mic_probe_summary(
+                    &status,
+                    &privacy,
+                    default_device_name.as_deref(),
+                    device_count,
+                    None,
+                );
+                return MicProbeReport {
+                    status,
+                    privacy,
+                    default_device_name,
+                    device_count,
+                    summary,
+                };
             }
         };
-        let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
-            Ok(c) => c,
-            Err(e) => {
-                if e.code() == E_ACCESSDENIED {
-                    return MicAccessStatus::Denied;
-                }
-                return MicAccessStatus::Unavailable(format!("cannot activate microphone: {e}"));
-            }
+
+        let (status, sample_rate_hz) = match activate_and_init_capture_client(&device) {
+            Ok((_client, fmt)) => (MicAccessStatus::Granted, Some(fmt.sample_rate)),
+            Err(CaptureInitError::AccessDenied) => (MicAccessStatus::Denied, None),
+            Err(CaptureInitError::Other(msg)) => (MicAccessStatus::Unavailable(msg), None),
         };
-        let mix = match client.GetMixFormat() {
-            Ok(m) => m,
-            Err(e) => {
-                if e.code() == E_ACCESSDENIED {
-                    return MicAccessStatus::Denied;
-                }
-                return MicAccessStatus::Unavailable(format!("cannot query mix format: {e}"));
-            }
-        };
-        let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix, None);
-        CoTaskMemFree(Some(mix as *const _));
-        match init_res {
-            Ok(()) => MicAccessStatus::Granted,
-            Err(e) if e.code() == E_ACCESSDENIED => MicAccessStatus::Denied,
-            Err(e) => MicAccessStatus::Unavailable(format!("microphone init failed: {e}")),
+
+        let summary = voice::format_mic_probe_summary(
+            &status,
+            &privacy,
+            default_device_name.as_deref(),
+            device_count,
+            sample_rate_hz,
+        );
+        MicProbeReport {
+            status,
+            privacy,
+            default_device_name,
+            device_count,
+            summary,
         }
+    }
+}
+
+/// Probe microphone availability and Windows privacy permission without starting capture.
+pub fn check_microphone_access() -> MicAccessStatus {
+    probe_microphone_detail().status
+}
+
+/// Capture live audio for `duration` on the selected (or default) microphone and return
+/// peak perceptual RMS `[0.0, 1.0]` plus whether all captured packets were silent.
+/// Intended to be invoked on a short background thread when the user clicks "Test Mic".
+pub fn sample_microphone_peak_rms(device_id: Option<&str>, duration: Duration) -> Result<MicTestResult, String> {
+    if matches!(
+        check_mic_privacy_policy(),
+        MicPrivacyPolicy::DeniedByUser | MicPrivacyPolicy::DeniedByPolicy
+    ) {
+        return Err(MIC_PRIVACY_BLOCKED_ERR.to_string());
+    }
+
+    let _com = ComGuard::init();
+    let clamped = duration.clamp(Duration::from_millis(100), Duration::from_secs(10));
+
+    // SAFETY: COM/WASAPI capture loop on the calling thread, cleaned up before return.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("WASAPI enumerator: {e}"))?;
+        let device = open_capture_device(&enumerator, device_id)?;
+        let (client, fmt) = activate_and_init_capture_client(&device).map_err(CaptureInitError::into_string)?;
+        let capture: IAudioCaptureClient = client
+            .GetService()
+            .map_err(|e| format!("WASAPI GetService capture: {e}"))?;
+        client.Start().map_err(|e| format!("WASAPI capture Start: {e}"))?;
+
+        let frame_bytes = fmt.frame_bytes();
+        let deadline = Instant::now() + clamped;
+        let mut peak_rms = 0.0_f32;
+        let mut any_non_silent = false;
+        let mut packet_count = 0usize;
+
+        while Instant::now() < deadline {
+            let mut packet_frames = capture.GetNextPacketSize().unwrap_or(0);
+            if packet_frames == 0 {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            while packet_frames > 0 && Instant::now() < deadline {
+                let mut data_ptr = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                if capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                packet_count += 1;
+                let is_silent_flag = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                if !is_silent_flag && num_frames > 0 && frame_bytes > 0 {
+                    let byte_len = (num_frames as usize) * frame_bytes;
+                    let raw = std::slice::from_raw_parts(data_ptr, byte_len);
+                    let pcm16 = voice::convert_to_24k_mono_pcm16(raw, fmt);
+                    let level = voice::rms_level(&pcm16);
+                    if level > peak_rms {
+                        peak_rms = level;
+                    }
+                    if pcm16.iter().any(|&b| b != 0) {
+                        any_non_silent = true;
+                    }
+                }
+                let _ = capture.ReleaseBuffer(num_frames);
+                packet_frames = capture.GetNextPacketSize().unwrap_or(0);
+            }
+        }
+
+        let _ = client.Stop();
+        Ok(MicTestResult {
+            peak_rms,
+            all_silent: !any_non_silent,
+            packet_count,
+        })
     }
 }
 
@@ -222,6 +598,12 @@ impl AudioCaptureBackend for WasapiCapture {
         if self.is_running() {
             return Ok(());
         }
+        if matches!(
+            check_mic_privacy_policy(),
+            MicPrivacyPolicy::DeniedByUser | MicPrivacyPolicy::DeniedByPolicy
+        ) {
+            return Err(MIC_PRIVACY_BLOCKED_ERR.to_string());
+        }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -238,16 +620,8 @@ impl AudioCaptureBackend for WasapiCapture {
                         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                             .map_err(|e| format!("WASAPI enumerator: {e}"))?;
                         let device = open_capture_device(&enumerator, target_id.as_deref())?;
-                        let client: IAudioClient = device
-                            .Activate(CLSCTX_ALL, None)
-                            .map_err(|e| format!("WASAPI Activate capture: {e}"))?;
-                        let mix_ptr = client.GetMixFormat().map_err(|e| format!("WASAPI GetMixFormat: {e}"))?;
-                        let fmt = parse_mix_format(mix_ptr);
-                        let init_res =
-                            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None);
-                        CoTaskMemFree(Some(mix_ptr as *const _));
-                        let fmt = fmt?;
-                        init_res.map_err(|e| format!("WASAPI capture Initialize: {e}"))?;
+                        let (client, fmt) =
+                            activate_and_init_capture_client(&device).map_err(CaptureInitError::into_string)?;
                         let capture: IAudioCaptureClient = client
                             .GetService()
                             .map_err(|e| format!("WASAPI GetService capture: {e}"))?;

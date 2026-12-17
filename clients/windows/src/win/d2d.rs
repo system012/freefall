@@ -2354,11 +2354,13 @@ pub struct OnboardingVisualState {
     pub provider_key_target: String,
     pub has_saved_key: bool,
     pub permissions: [bool; 3],
+    pub mic_detail: String,
     pub hotkey_ptt: String,
     pub disclosure_accepted: bool,
     pub can_go_back: bool,
     pub can_skip: bool,
     pub primary_label: String,
+    pub hovered_point: Option<(f32, f32)>,
 }
 
 impl Default for OnboardingVisualState {
@@ -2371,11 +2373,13 @@ impl Default for OnboardingVisualState {
             provider_key_target: "Freefall:OPENAI_API_KEY".to_string(),
             has_saved_key: true,
             permissions: [true, true, true],
+            mic_detail: String::new(),
             hotkey_ptt: "Ctrl+Space".to_string(),
             disclosure_accepted: false,
             can_go_back: false,
             can_skip: true,
             primary_label: "Continue".to_string(),
+            hovered_point: None,
         }
     }
 }
@@ -2386,6 +2390,22 @@ pub fn onboarding_disclosure_checkbox_rect(layout: &OnboardingLayout) -> Rect {
     let card1 = Rect::new(c.x, c.y, c.w, 126.0);
     let disc = Rect::new(c.x, card1.bottom() + 12.0, c.w, 100.0);
     Rect::new(disc.x + 16.0, disc.y + 68.0, disc.w - 32.0, 24.0)
+}
+
+/// Computes the Microphone row's interactive `(Allow Mic…, Refresh)` button rects inside
+/// the Onboarding layout (`720x700` DIP). Shared by `draw_onboarding` and `OnboardingHitAreas`.
+pub fn onboarding_mic_action_rects(layout: &OnboardingLayout) -> (Rect, Rect) {
+    let c = layout.content;
+    let card1 = Rect::new(c.x, c.y, c.w, 126.0);
+    let disc = Rect::new(c.x, card1.bottom() + 12.0, c.w, 100.0);
+    let mic_row_y = disc.bottom() + 12.0 + 47.0;
+    let refresh_btn = Rect::new(c.right() - 12.0 - 72.0, mic_row_y + 8.0, 72.0, 24.0);
+    let allow_btn = Rect::new(refresh_btn.x - 8.0 - 94.0, mic_row_y + 8.0, 94.0, 24.0);
+    (allow_btn, refresh_btn)
+}
+
+fn is_hovered(hover: Option<(f32, f32)>, r: Rect) -> bool {
+    hover.is_some_and(|(x, y)| r.contains(x, y))
 }
 
 /// Renders the `720 x 700` DIP Onboarding window with altitude sky hero, 3-step pills,
@@ -2686,6 +2706,14 @@ pub fn draw_onboarding(
 
     // Windows Access checks (3 rows, driven by real probed status).
     let focuses = PermissionFocus::rows(&state.permissions);
+    let (ob_allow_mic_btn, ob_refresh_perms_btn) = onboarding_mic_action_rects(layout);
+    let mic_sub = if !state.mic_detail.is_empty() {
+        state.mic_detail.as_str()
+    } else if state.permissions[1] {
+        "24 kHz mono capture ready"
+    } else {
+        "Microphone unavailable or denied in Windows Privacy Settings"
+    };
     let perm_labels = [
         (
             "Screen Capture",
@@ -2695,14 +2723,7 @@ pub fn draw_onboarding(
                 "Windows.Graphics.Capture unavailable on this system"
             },
         ),
-        (
-            "Microphone (WASAPI)",
-            if state.permissions[1] {
-                "24 kHz mono capture ready"
-            } else {
-                "Microphone unavailable or denied in Windows Privacy Settings"
-            },
-        ),
+        ("Microphone (WASAPI)", mic_sub),
         (
             "Desktop Control (UIA)",
             "Standard apps ready (Admin apps isolated by UIPI)",
@@ -2718,6 +2739,11 @@ pub fn draw_onboarding(
             PermissionFocus::Waiting => palette.ink3,
         };
         fill_circle(rt, row.x + 18.0, row.y + 20.0, 5.0, badge_col)?;
+        let sub_w = if i == 1 {
+            (ob_allow_mic_btn.x - (row.x + 34.0) - 8.0).max(120.0)
+        } else {
+            row.w - 48.0
+        };
         draw_text(
             rt,
             dwrite,
@@ -2733,13 +2759,33 @@ pub fn draw_onboarding(
             rt,
             dwrite,
             sub,
-            Rect::new(row.x + 34.0, row.y + 20.0, row.w - 48.0, 16.0),
+            Rect::new(row.x + 34.0, row.y + 20.0, sub_w, 16.0),
             Typography::CAPTION,
             palette.ink2_ob,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        if i == 1 {
+            draw_settings_button_hover(
+                rt,
+                dwrite,
+                ob_allow_mic_btn,
+                "Allow Mic…",
+                !state.permissions[1],
+                is_hovered(state.hovered_point, ob_allow_mic_btn),
+                palette,
+            )?;
+            draw_settings_button_hover(
+                rt,
+                dwrite,
+                ob_refresh_perms_btn,
+                "Refresh",
+                false,
+                is_hovered(state.hovered_point, ob_refresh_perms_btn),
+                palette,
+            )?;
+        }
         py = row.bottom() + 7.0;
     }
 
@@ -2750,7 +2796,20 @@ pub fn draw_onboarding(
         0.0,
         palette.hairline,
     )?;
-    fill_rounded(rt, layout.back_btn, 7.0, palette.surface_sunken_ob)?;
+    let back_hover = state.can_go_back && is_hovered(state.hovered_point, layout.back_btn);
+    fill_rounded(
+        rt,
+        layout.back_btn,
+        7.0,
+        if back_hover {
+            palette.canopy_soft
+        } else {
+            palette.surface_sunken_ob
+        },
+    )?;
+    if back_hover {
+        stroke_rounded(rt, layout.back_btn, 7.0, palette.canopy.with_alpha(0.5), 0.9)?;
+    }
     draw_text(
         rt,
         dwrite,
@@ -2763,6 +2822,9 @@ pub fn draw_onboarding(
         false,
     )?;
     if state.can_skip {
+        if is_hovered(state.hovered_point, layout.skip_btn) {
+            fill_rounded(rt, layout.skip_btn, 7.0, palette.ink.with_alpha(0.06))?;
+        }
         draw_text(
             rt,
             dwrite,
@@ -2776,11 +2838,14 @@ pub fn draw_onboarding(
         )?;
     }
     let primary_enabled = state.step != OnboardingStep::Share || state.disclosure_accepted;
+    let primary_hover = primary_enabled && is_hovered(state.hovered_point, layout.primary_btn);
     fill_rounded(
         rt,
         layout.primary_btn,
         7.0,
-        if primary_enabled {
+        if primary_hover {
+            palette.canopy_hi
+        } else if primary_enabled {
             palette.action
         } else {
             palette.ink3.with_alpha(0.45)
@@ -2809,6 +2874,11 @@ pub struct SettingsVisualState {
     pub provider_key_saved: bool,
     pub ask_before_acting: bool,
     pub mic_status: String,
+    pub mic_privacy_denied: bool,
+    pub mic_level_test: Option<f32>,
+    pub mic_check_counter: u32,
+    pub mic_devices: Vec<String>,
+    pub selected_mic_name: String,
     pub hotkey_status: String,
     pub running_apps: Vec<String>,
     pub update_status: String,
@@ -2816,6 +2886,7 @@ pub struct SettingsVisualState {
     pub model_focused: bool,
     pub key_draft: String,
     pub key_focused: bool,
+    pub hovered_point: Option<(f32, f32)>,
 }
 
 impl Default for SettingsVisualState {
@@ -2828,6 +2899,11 @@ impl Default for SettingsVisualState {
             provider_key_saved: true,
             ask_before_acting: true,
             mic_status: "Microphone ready (WASAPI 24 kHz mono)".to_string(),
+            mic_privacy_denied: false,
+            mic_level_test: None,
+            mic_check_counter: 0,
+            mic_devices: Vec::new(),
+            selected_mic_name: String::new(),
             hotkey_status: "All global shortcuts clear — no conflicts detected".to_string(),
             running_apps: vec![
                 "Code.exe".to_string(),
@@ -2839,6 +2915,7 @@ impl Default for SettingsVisualState {
             model_focused: false,
             key_draft: String::new(),
             key_focused: false,
+            hovered_point: None,
         }
     }
 }
@@ -2862,6 +2939,8 @@ pub struct SettingsPaneGeometry {
     pub voice_tts_engine_segments: [Rect; 3],
     pub voice_test_reply_btn: Rect,
     pub voice_stt_engine_segments: [Rect; 2],
+    pub voice_allow_mic_btn: Rect,
+    pub voice_test_mic_btn: Rect,
     pub voice_refresh_mic_btn: Rect,
     // Tab 2: Models
     pub models_provider_pills: [Rect; 8],
@@ -2920,26 +2999,29 @@ impl SettingsPaneGeometry {
         let gen_rerun_onboarding_btn = Rect::new(g_c3.right() - 174.0, g_c3.y + 66.0, 160.0, 26.0);
 
         // --- Tab 1: Voice ---
-        let v_c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
-        let voice_tts_toggle = Rect::new(v_c1.right() - 54.0, v_c1.y + 34.0, 40.0, 22.0);
-        let v_tts_track = Rect::new(v_c1.right() - 14.0 - 258.0, v_c1.y + 68.0, 258.0, 26.0);
+        let v_c1 = Rect::new(p.x, p.y + 34.0, p.w, 138.0);
+        let voice_tts_toggle = Rect::new(v_c1.right() - 54.0, v_c1.y + 32.0, 40.0, 22.0);
+        let v_tts_track = Rect::new(v_c1.right() - 14.0 - 258.0, v_c1.y + 64.0, 258.0, 26.0);
         let vt_w = v_tts_track.w / 3.0;
         let voice_tts_engine_segments = [
             Rect::new(v_tts_track.x, v_tts_track.y, vt_w, v_tts_track.h),
             Rect::new(v_tts_track.x + vt_w, v_tts_track.y, vt_w, v_tts_track.h),
             Rect::new(v_tts_track.x + vt_w * 2.0, v_tts_track.y, vt_w, v_tts_track.h),
         ];
-        let voice_test_reply_btn = Rect::new(v_c1.right() - 150.0, v_c1.y + 106.0, 136.0, 26.0);
+        let voice_test_reply_btn = Rect::new(v_c1.right() - 150.0, v_c1.y + 100.0, 136.0, 26.0);
 
-        let v_c2 = Rect::new(p.x, v_c1.bottom() + 12.0, p.w, 106.0);
-        let v_stt_track = Rect::new(v_c2.right() - 14.0 - 220.0, v_c2.y + 34.0, 220.0, 26.0);
+        let v_c2 = Rect::new(p.x, v_c1.bottom() + 10.0, p.w, 98.0);
+        let v_stt_track = Rect::new(v_c2.right() - 14.0 - 220.0, v_c2.y + 32.0, 220.0, 26.0);
         let vs_w = v_stt_track.w / 2.0;
         let voice_stt_engine_segments = [
             Rect::new(v_stt_track.x, v_stt_track.y, vs_w, v_stt_track.h),
             Rect::new(v_stt_track.x + vs_w, v_stt_track.y, vs_w, v_stt_track.h),
         ];
-        let v_c3 = Rect::new(p.x, v_c2.bottom() + 12.0, p.w, 98.0);
-        let voice_refresh_mic_btn = Rect::new(v_c3.right() - 154.0, v_c3.y + 60.0, 140.0, 26.0);
+        let v_c3 = Rect::new(p.x, v_c2.bottom() + 10.0, p.w, 146.0);
+        let mic_btn_y = v_c3.y + 106.0;
+        let voice_allow_mic_btn = Rect::new(v_c3.x + 14.0, mic_btn_y, 148.0, 26.0);
+        let voice_test_mic_btn = Rect::new(voice_allow_mic_btn.right() + 10.0, mic_btn_y, 96.0, 26.0);
+        let voice_refresh_mic_btn = Rect::new(voice_test_mic_btn.right() + 10.0, mic_btn_y, 88.0, 26.0);
 
         // --- Tab 2: Models ---
         let m_c1 = Rect::new(p.x, p.y + 34.0, p.w, 114.0);
@@ -3020,6 +3102,8 @@ impl SettingsPaneGeometry {
             voice_tts_engine_segments,
             voice_test_reply_btn,
             voice_stt_engine_segments,
+            voice_allow_mic_btn,
+            voice_test_mic_btn,
             voice_refresh_mic_btn,
             models_provider_pills,
             models_name_input,
@@ -3122,8 +3206,23 @@ fn draw_settings_button(
     primary: bool,
     palette: &Palette,
 ) -> Result<(), String> {
+    draw_settings_button_hover(rt, dwrite, rect, label, primary, false, palette)
+}
+
+fn draw_settings_button_hover(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+    palette: &Palette,
+) -> Result<(), String> {
     if primary {
-        fill_rounded(rt, rect, 6.0, palette.canopy)?;
+        fill_rounded(rt, rect, 6.0, if hovered { palette.canopy_hi } else { palette.canopy })?;
+        if hovered {
+            stroke_rounded(rt, rect, 6.0, Color::WHITE.with_alpha(0.45), 1.0)?;
+        }
         draw_text(
             rt,
             dwrite,
@@ -3136,15 +3235,30 @@ fn draw_settings_button(
             false,
         )
     } else {
-        fill_rounded(rt, rect, 6.0, palette.surface)?;
-        stroke_rounded(rt, rect, 6.0, palette.hairline_strong, 0.9)?;
+        fill_rounded(
+            rt,
+            rect,
+            6.0,
+            if hovered { palette.canopy_soft } else { palette.surface },
+        )?;
+        stroke_rounded(
+            rt,
+            rect,
+            6.0,
+            if hovered {
+                palette.canopy.with_alpha(0.65)
+            } else {
+                palette.hairline_strong
+            },
+            if hovered { 1.1 } else { 0.9 },
+        )?;
         draw_text(
             rt,
             dwrite,
             label,
             rect,
             Typography::CAPTION,
-            palette.ink,
+            if hovered { palette.accent_text } else { palette.ink },
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -3159,6 +3273,20 @@ fn draw_settings_toggle_row(
     toggle_rect: Rect,
     label: &str,
     on: bool,
+    palette: &Palette,
+) -> Result<(), String> {
+    draw_settings_toggle_row_hover(rt, dwrite, card, toggle_rect, label, on, false, palette)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_toggle_row_hover(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    card: Rect,
+    toggle_rect: Rect,
+    label: &str,
+    on: bool,
+    hovered: bool,
     palette: &Palette,
 ) -> Result<(), String> {
     draw_text(
@@ -3177,7 +3305,17 @@ fn draw_settings_toggle_row(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_toggle_switch(rt, toggle_rect, on, palette)
+    draw_toggle_switch(rt, toggle_rect, on, palette)?;
+    if hovered {
+        stroke_rounded(
+            rt,
+            toggle_rect,
+            toggle_rect.h * 0.5,
+            palette.canopy.with_alpha(0.7),
+            1.2,
+        )?;
+    }
+    Ok(())
 }
 
 /// Renders the `700 x 520` DIP Settings window (`170` DIP left nav rail + all 7 distinct right panes).
@@ -3201,9 +3339,12 @@ pub fn draw_settings(
     let active = state.active_section.min(nav_names.len() - 1);
     for (i, (r, name)) in layout.nav_items.iter().zip(nav_names.iter()).enumerate() {
         let selected = i == active;
+        let hovered = !selected && is_hovered(state.hovered_point, *r);
         if selected {
             fill_rounded(rt, *r, 7.0, palette.canopy_soft)?;
             fill_rounded(rt, Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, palette.canopy)?;
+        } else if hovered {
+            fill_rounded(rt, *r, 7.0, palette.ink.with_alpha(0.06))?;
         }
         draw_text(
             rt,
@@ -3211,7 +3352,13 @@ pub fn draw_settings(
             name,
             Rect::new(r.x + 12.0, r.y, r.w - 16.0, r.h),
             Typography::HEADLINE,
-            if selected { palette.accent_text } else { palette.ink2 },
+            if selected {
+                palette.accent_text
+            } else if hovered {
+                palette.ink
+            } else {
+                palette.ink2
+            },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -3232,7 +3379,15 @@ pub fn draw_settings(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_settings_button(rt, dwrite, geom.close_btn, "Close", false, palette)?;
+    draw_settings_button_hover(
+        rt,
+        dwrite,
+        geom.close_btn,
+        "Close",
+        false,
+        is_hovered(state.hovered_point, geom.close_btn),
+        palette,
+    )?;
 
     match active {
         0 => draw_settings_general(rt, dwrite, p, &geom, state, palette),
@@ -3309,52 +3464,57 @@ fn draw_settings_general(
 
     let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 164.0);
     draw_settings_card(rt, dwrite, c2, "Companion & Drawings", palette)?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c2,
         geom.gen_show_buddy_toggle,
         "Show the buddy",
         state.settings.show_buddy,
+        is_hovered(state.hovered_point, geom.gen_show_buddy_toggle),
         palette,
     )?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c2,
         geom.gen_follow_cursor_toggle,
         "Follow cursor when idle",
         state.settings.follow_cursor,
+        is_hovered(state.hovered_point, geom.gen_follow_cursor_toggle),
         palette,
     )?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c2,
         geom.gen_draw_enabled_toggle,
         "Let Freefall draw on screen",
         state.settings.draw_enabled,
+        is_hovered(state.hovered_point, geom.gen_draw_enabled_toggle),
         palette,
     )?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c2,
         geom.gen_draw_visible_toggle,
         "Let model see drawings",
         state.settings.draw_visible,
+        is_hovered(state.hovered_point, geom.gen_draw_visible_toggle),
         palette,
     )?;
 
     let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 102.0);
     draw_settings_card(rt, dwrite, c3, "Startup & Setup", palette)?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c3,
         geom.gen_autostart_toggle,
         "Open Freefall at Windows sign-in (HKCU\\...\\Run)",
         state.settings.open_at_login,
+        is_hovered(state.hovered_point, geom.gen_autostart_toggle),
         palette,
     )?;
     draw_text(
@@ -3368,12 +3528,13 @@ fn draw_settings_general(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_settings_button(
+    draw_settings_button_hover(
         rt,
         dwrite,
         geom.gen_rerun_onboarding_btn,
         "Run onboarding again",
         false,
+        is_hovered(state.hovered_point, geom.gen_rerun_onboarding_btn),
         palette,
     )
 }
@@ -3386,15 +3547,16 @@ fn draw_settings_voice(
     state: &SettingsVisualState,
     palette: &Palette,
 ) -> Result<(), String> {
-    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 146.0);
+    let c1 = Rect::new(p.x, p.y + 34.0, p.w, 138.0);
     draw_settings_card(rt, dwrite, c1, "Spoken Replies (TTS)", palette)?;
-    draw_settings_toggle_row(
+    draw_settings_toggle_row_hover(
         rt,
         dwrite,
         c1,
         geom.voice_tts_toggle,
         "Speak replies (TTS)",
         state.settings.tts_enabled,
+        is_hovered(state.hovered_point, geom.voice_tts_toggle),
         palette,
     )?;
     draw_text(
@@ -3436,16 +3598,17 @@ fn draw_settings_voice(
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_settings_button(
+    draw_settings_button_hover(
         rt,
         dwrite,
         geom.voice_test_reply_btn,
         "Play a test reply",
         true,
+        is_hovered(state.hovered_point, geom.voice_test_reply_btn),
         palette,
     )?;
 
-    let c2 = Rect::new(p.x, c1.bottom() + 12.0, p.w, 106.0);
+    let c2 = Rect::new(p.x, c1.bottom() + 10.0, p.w, 98.0);
     draw_settings_card(rt, dwrite, c2, "Speech-to-Text (STT)", palette)?;
     draw_text(
         rt,
@@ -3475,7 +3638,7 @@ fn draw_settings_voice(
         rt,
         dwrite,
         "Active STT model",
-        Rect::new(c2.x + 14.0, c2.y + 72.0, 140.0, 20.0),
+        Rect::new(c2.x + 14.0, c2.y + 66.0, 140.0, 20.0),
         Typography::CAPTION,
         palette.ink2,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3486,7 +3649,7 @@ fn draw_settings_voice(
         rt,
         dwrite,
         &state.settings.stt_model,
-        Rect::new(c2.x + 160.0, c2.y + 72.0, c2.w - 174.0, 20.0),
+        Rect::new(c2.x + 160.0, c2.y + 66.0, c2.w - 174.0, 20.0),
         Typography::MONO_STRONG,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -3494,33 +3657,122 @@ fn draw_settings_voice(
         false,
     )?;
 
-    let c3 = Rect::new(p.x, c2.bottom() + 12.0, p.w, 98.0);
+    let c3 = Rect::new(p.x, c2.bottom() + 10.0, p.w, 146.0);
     draw_settings_card(rt, dwrite, c3, "Microphone (WASAPI)", palette)?;
-    let mic_ok = state.mic_status.to_ascii_lowercase().contains("ready");
-    fill_circle(
-        rt,
-        c3.x + 20.0,
-        c3.y + 44.0,
-        4.5,
-        if mic_ok { palette.landed } else { palette.hold },
-    )?;
+    let lower_status = state.mic_status.to_ascii_lowercase();
+    let mic_ok = !state.mic_privacy_denied
+        && (lower_status.contains("ready") || lower_status.contains("working") || lower_status.contains("active"));
+    let dot_col = if state.mic_privacy_denied {
+        palette.cutaway
+    } else if mic_ok {
+        palette.landed
+    } else {
+        palette.hold
+    };
+    fill_circle(rt, c3.x + 20.0, c3.y + 42.0, 4.5, dot_col)?;
     draw_text(
         rt,
         dwrite,
         &state.mic_status,
-        Rect::new(c3.x + 32.0, c3.y + 33.0, c3.w - 46.0, 22.0),
+        Rect::new(c3.x + 32.0, c3.y + 32.0, c3.w - 46.0, 20.0),
         Typography::CALLOUT,
         palette.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
     )?;
-    draw_settings_button(
+
+    // Active device subtitle (when known).
+    let device_line = if !state.selected_mic_name.is_empty() {
+        if state.mic_devices.len() > 1 {
+            format!(
+                "Device: {} ({} active)",
+                state.selected_mic_name,
+                state.mic_devices.len()
+            )
+        } else {
+            format!("Device: {}", state.selected_mic_name)
+        }
+    } else if state.mic_privacy_denied {
+        "Enable desktop app microphone access in Windows Privacy > Microphone".to_string()
+    } else {
+        "Click Test Mic to verify live WASAPI capture level".to_string()
+    };
+    draw_text(
+        rt,
+        dwrite,
+        &device_line,
+        Rect::new(c3.x + 14.0, c3.y + 54.0, c3.w - 28.0, 16.0),
+        Typography::CAPTION,
+        palette.ink2,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // Live / test RMS level bar.
+    let bar_track = Rect::new(c3.x + 14.0, c3.y + 78.0, c3.w - 128.0, 12.0);
+    fill_rounded(rt, bar_track, 6.0, palette.surface)?;
+    stroke_rounded(rt, bar_track, 6.0, palette.hairline, 0.8)?;
+    let (level_label, level_col) = if let Some(lvl) = state.mic_level_test {
+        let clamped = lvl.clamp(0.0, 1.0);
+        let fill_w = (bar_track.w * clamped).max(if clamped > 0.005 { 6.0 } else { 0.0 });
+        let fill_col = if clamped >= 0.04 {
+            palette.landed
+        } else {
+            palette.canopy
+        };
+        if fill_w > 0.5 {
+            fill_rounded(
+                rt,
+                Rect::new(bar_track.x, bar_track.y, fill_w, bar_track.h),
+                6.0,
+                fill_col,
+            )?;
+        }
+        let pct = (clamped * 100.0).round() as u32;
+        (format!("Peak {pct}%"), fill_col)
+    } else {
+        ("Not tested".to_string(), palette.ink3)
+    };
+    draw_text(
+        rt,
+        dwrite,
+        &level_label,
+        Rect::new(bar_track.right() + 10.0, c3.y + 74.0, 96.0, 20.0),
+        Typography::MONO,
+        level_col,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+
+    // 3 non-overlapping action buttons: Allow Microphone…, Test Mic, Refresh.
+    draw_settings_button_hover(
+        rt,
+        dwrite,
+        geom.voice_allow_mic_btn,
+        "Allow Microphone…",
+        state.mic_privacy_denied,
+        is_hovered(state.hovered_point, geom.voice_allow_mic_btn),
+        palette,
+    )?;
+    draw_settings_button_hover(
+        rt,
+        dwrite,
+        geom.voice_test_mic_btn,
+        "Test Mic",
+        false,
+        is_hovered(state.hovered_point, geom.voice_test_mic_btn),
+        palette,
+    )?;
+    draw_settings_button_hover(
         rt,
         dwrite,
         geom.voice_refresh_mic_btn,
-        "Refresh Mic Status",
+        "Refresh",
         false,
+        is_hovered(state.hovered_point, geom.voice_refresh_mic_btn),
         palette,
     )
 }

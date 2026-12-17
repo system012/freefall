@@ -3,32 +3,34 @@
 //! and right-click context menu.
 
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDC, ReleaseDC,
 };
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4,
     NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, HICON, ICONINFO, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, WM_APP,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows::core::w;
 
 use crate::ui::layout::Rect;
 use crate::ui::theme::{BASE_DPI, Color, Palette, ThemeConfig};
 use crate::win::d2d::{D2dContext, create_drop_geometry, read_wic_bitmap_bgra, to_d2d_color};
-use crate::win::shell_win::primary_work_area;
+use crate::win::shell_win::{dpi_scale, primary_monitor_dpi, primary_work_area};
 
 /// Window message delivered to the tray owner HWND on tray icon events.
 pub const WM_TRAY_ICON: u32 = WM_APP + 42;
 const TRAY_ICON_UID: u32 = 1;
 
+const ID_TOGGLE_POPOVER: usize = 1000;
 const ID_OPEN_COMMAND_BAR: usize = 1001;
 const ID_TOGGLE_LIVE: usize = 1002;
 const ID_MODE_DRY_RUN: usize = 1010;
@@ -44,6 +46,7 @@ const ID_QUIT: usize = 1099;
 /// Action chosen from the System Tray right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
+    TogglePopover,
     OpenCommandBar,
     ToggleLive,
     SetMode(Mode),
@@ -108,7 +111,23 @@ impl TrayIcon {
         Ok(())
     }
 
-    /// Returns the tray icon's screen bounding rect for anchoring the Popover,
+    /// Re-registers the tray icon after Windows Explorer restarts (`TaskbarCreated`).
+    pub fn reinstall(&mut self) -> bool {
+        let mut nid = make_nid(self.owner, self.icon, self.active);
+        // SAFETY: re-adds existing icon handle to the restarted shell taskbar.
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        if added {
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            // SAFETY: restores version 4 semantics.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            }
+            self.installed = true;
+        }
+        added
+    }
+
+    /// Returns the tray icon's screen bounding rect in physical pixels for anchoring the Popover,
     /// falling back to the bottom-right corner of the primary work area if hidden in overflow.
     pub fn anchor_rect(&self) -> Rect {
         let id = NOTIFYICONIDENTIFIER {
@@ -132,6 +151,13 @@ impl TrayIcon {
         }
         let work = primary_work_area();
         Rect::new(work.right() - 48.0, work.bottom() - 24.0, 24.0, 24.0)
+    }
+
+    /// Returns the tray icon's anchor rectangle converted into logical DIPs at `dpi`.
+    pub fn anchor_rect_dips(&self, dpi: f32) -> Rect {
+        let r = self.anchor_rect();
+        let scale = dpi_scale(dpi);
+        Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale)
     }
 
     /// Shows the System Tray right-click context menu at `pt` and returns the selected action.
@@ -184,6 +210,7 @@ impl TrayIcon {
                 w!("Guide"),
             );
 
+            let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_POPOVER, w!("Open Freefall"));
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -215,11 +242,14 @@ impl TrayIcon {
                 self.owner,
                 None,
             );
+            // Microsoft TrackPopupMenu requirement so clicking outside reliably dismisses the menu.
+            let _ = PostMessageW(Some(self.owner), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             cmd.0 as usize
         };
 
         match choice {
+            ID_TOGGLE_POPOVER => Some(TrayMenuAction::TogglePopover),
             ID_OPEN_COMMAND_BAR => Some(TrayMenuAction::OpenCommandBar),
             ID_TOGGLE_LIVE => Some(TrayMenuAction::ToggleLive),
             ID_MODE_DRY_RUN => Some(TrayMenuAction::SetMode(Mode::DryRun)),
@@ -271,10 +301,13 @@ fn make_nid(owner: HWND, icon: HICON, active: bool) -> NOTIFYICONDATAW {
     nid
 }
 
-/// Programmatically renders a crisp 32x32 high-DPI Drop silhouette `HICON` via Direct2D.
+/// Programmatically renders a crisp DPI-matched Drop silhouette `HICON` via Direct2D.
 /// Uses Canopy orange (`#FF6233`) when active, or theme-adaptive ink when idle.
 pub fn create_drop_hicon(ctx: &D2dContext, palette: &Palette, active: bool) -> Result<HICON, String> {
-    let size = 32u32;
+    let dpi = primary_monitor_dpi();
+    // SAFETY: queries native small-icon pixel metric for the primary display DPI.
+    let metric = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi.round().max(BASE_DPI) as u32) };
+    let size = if metric > 0 { metric.max(16) as u32 } else { 32u32 };
     let (bitmap, rt) = ctx.create_wic_target(size, size, BASE_DPI)?;
     let geom = create_drop_geometry(&ctx.factory)?;
     let fill_col = if active { Color::from_hex(0xFF6233) } else { palette.ink };

@@ -85,7 +85,7 @@ pub fn render_all_shots(out_dir: &Path) -> Result<Vec<ShotReport>, String> {
         ..Default::default()
     };
 
-    let mut reports = Vec::with_capacity(25);
+    let mut reports = Vec::with_capacity(27);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_dark.png", dark)?);
     reports.push(render_buddy_states(&ctx, out_dir, "buddy_states_light.png", light)?);
     reports.push(render_command_bar_shot(&ctx, out_dir, "command_bar_dark.png", dark)?);
@@ -102,6 +102,20 @@ pub fn render_all_shots(out_dir: &Path) -> Result<Vec<ShotReport>, String> {
     reports.push(render_draw_overlay_shot(&ctx, out_dir, "draw_overlay_dark.png", dark)?);
     reports.push(render_onboarding_shot(&ctx, out_dir, "onboarding_dark.png", dark)?);
     reports.push(render_settings_shot(&ctx, out_dir, "settings_dark.png", dark)?);
+    reports.push(render_settings_voice_shot(
+        &ctx,
+        out_dir,
+        "settings_voice_dark.png",
+        dark,
+        BASE_DPI,
+    )?);
+    reports.push(render_settings_voice_shot(
+        &ctx,
+        out_dir,
+        "settings_hidpi_200_dark.png",
+        dark,
+        BASE_DPI * 2.0,
+    )?);
     reports.push(render_settings_models_shot(
         &ctx,
         out_dir,
@@ -131,7 +145,24 @@ fn finish_and_save<F>(
 where
     F: FnOnce(&ID2D1RenderTarget) -> Result<(), String>,
 {
-    let (bitmap, rt) = ctx.create_wic_target(width, height, BASE_DPI)?;
+    finish_and_save_dpi(ctx, out_dir, name, width, height, BASE_DPI, bg, draw_fn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_and_save_dpi<F>(
+    ctx: &D2dContext,
+    out_dir: &Path,
+    name: &str,
+    width: u32,
+    height: u32,
+    dpi: f32,
+    bg: Color,
+    draw_fn: F,
+) -> Result<ShotReport, String>
+where
+    F: FnOnce(&ID2D1RenderTarget) -> Result<(), String>,
+{
+    let (bitmap, rt) = ctx.create_wic_target(width, height, dpi)?;
     // SAFETY: paired BeginDraw/EndDraw on offscreen WIC render target.
     unsafe {
         rt.BeginDraw();
@@ -543,6 +574,8 @@ fn render_onboarding_shot(
     let layout = layout_onboarding(110.0);
     let state = OnboardingVisualState {
         step: OnboardingStep::Agent,
+        permissions: [true, false, true],
+        mic_detail: "Microphone denied in Windows Privacy Settings — click Allow Mic…".to_string(),
         ..Default::default()
     };
     finish_and_save(
@@ -579,6 +612,35 @@ fn render_settings_shot(
         palette.surface,
         |rt| draw_settings(rt, &ctx.dwrite, &layout, &state, &palette),
     )
+}
+
+fn render_settings_voice_shot(
+    ctx: &D2dContext,
+    out_dir: &Path,
+    name: &str,
+    theme: ThemeConfig,
+    dpi: f32,
+) -> Result<ShotReport, String> {
+    let palette = Palette::for_config(theme);
+    let layout = layout_settings();
+    let state = SettingsVisualState {
+        active_section: 1,
+        settings: AppSettings::default(),
+        provider_key_saved: true,
+        mic_status: "Mic active (peak 42%) — checked #1".to_string(),
+        mic_privacy_denied: false,
+        mic_level_test: Some(0.42),
+        mic_check_counter: 1,
+        mic_devices: vec!["USB Studio Microphone".to_string()],
+        selected_mic_name: "USB Studio Microphone".to_string(),
+        ..Default::default()
+    };
+    let scale = (dpi / BASE_DPI).max(1.0);
+    let px_w = (SETTINGS_W * scale).round() as u32;
+    let px_h = (SETTINGS_H * scale).round() as u32;
+    finish_and_save_dpi(ctx, out_dir, name, px_w, px_h, dpi, palette.surface, |rt| {
+        draw_settings(rt, &ctx.dwrite, &layout, &state, &palette)
+    })
 }
 
 fn render_settings_models_shot(

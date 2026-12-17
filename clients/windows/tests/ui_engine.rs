@@ -7,8 +7,9 @@ use freefall_client_core::serde_json::json;
 use freefall_client_core::session::{ClientEvent, ClientStateKind};
 
 use freefall_windows::ui::app_state::{
-    AppSettings, CaptureScopeSetting, ClockBreakdown, DayGroup, PointerTolerance, SttEngine, TaskBook, TtsEngine,
-    UiBridge,
+    AppSettings, CaptureScopeSetting, ClockBreakdown, DayGroup, PointerTolerance, SETTINGS_VERSION, SttEngine,
+    TaskBook, TrayClickKind, TtsEngine, UiBridge, classify_tray_event, dpi_scale, px_to_dip as app_px_to_dip,
+    scale_dip_to_px,
 };
 use freefall_windows::ui::buddy::{
     APPROVE_SETTLE_SECS, AUTO_RESET_SECS, BuddyModel, BuddyState, ConfirmKeyAction, ConfirmRejectReason, REST_OFFSET,
@@ -189,6 +190,7 @@ fn flight_arc_bezier_tilt_scale_trail_ripple_and_reduce_motion() {
 #[test]
 fn buddy_state_machine_animations_and_auto_reset() {
     let mut b = BuddyModel::new(Point2D::new(100.0, 100.0), 0.0);
+    b.follow_cursor = true;
 
     // Idle cursor follow with (24, 20) rest offset.
     b.set_cursor(Point2D::new(300.0, 200.0));
@@ -648,4 +650,102 @@ fn app_settings_json_roundtrip_taskbook_and_ui_bridge() {
     step.nums = vec![80, 80];
     bridge.on_client_event(&ClientEvent::Draw(DrawCommand::Shape(step)), 2.0, now, &[]);
     assert_eq!(bridge.draw.len(), 1);
+}
+
+#[test]
+fn settings_default_follow_cursor_is_false_and_migrates_v0_to_v1() {
+    let defaults = AppSettings::default();
+    assert!(!defaults.follow_cursor);
+    assert_eq!(defaults.settings_version, SETTINGS_VERSION);
+
+    // Legacy v0 settings (no settings_version) with follow_cursor: true migrate once to false.
+    let v0_json = r#"{"follow_cursor": true, "mode": "guide"}"#;
+    let migrated = AppSettings::from_json_str(v0_json).expect("v0 json");
+    assert!(!migrated.follow_cursor);
+    assert_eq!(migrated.settings_version, SETTINGS_VERSION);
+    assert_eq!(migrated.mode, Mode::Guide);
+
+    // Explicit v0 settings_version: 0 also migrates to false.
+    let v0_explicit = r#"{"settings_version": 0, "follow_cursor": true}"#;
+    let migrated2 = AppSettings::from_json_str(v0_explicit).expect("v0 explicit json");
+    assert!(!migrated2.follow_cursor);
+    assert_eq!(migrated2.settings_version, SETTINGS_VERSION);
+
+    // v1 settings respect an explicit user opt-in to follow_cursor: true.
+    let v1_opt_in = AppSettings {
+        follow_cursor: true,
+        ..AppSettings::default()
+    };
+    let roundtrip = AppSettings::from_json_str(&v1_opt_in.to_json_string()).expect("v1 json");
+    assert!(roundtrip.follow_cursor);
+    assert_eq!(roundtrip.settings_version, SETTINGS_VERSION);
+}
+
+#[test]
+fn buddy_stays_hidden_and_stationary_while_idle_when_follow_cursor_is_false() {
+    let start = Point2D::new(200.0, 200.0);
+    let mut b = BuddyModel::new(start, 0.0);
+    assert!(!b.follow_cursor);
+
+    // Move hardware cursor across the screen while Idle.
+    b.set_cursor(Point2D::new(1400.0, 800.0));
+    for i in 1..=120 {
+        b.tick(i as f64 / 60.0, 1.0 / 60.0, 0.0);
+    }
+    assert_eq!(
+        b.position(),
+        start,
+        "must not chase cursor while follow_cursor is false"
+    );
+    assert!(!b.frame(2.0, 1920.0).visible, "must stay hidden while Idle");
+
+    // Becoming active makes the Drop visible.
+    b.set_state(BuddyState::Listening, None, 2.5);
+    assert!(b.frame(2.6, 1920.0).visible);
+
+    // Returning to Idle hides it again.
+    b.set_state(BuddyState::Idle, None, 3.0);
+    assert!(!b.frame(3.1, 1920.0).visible);
+
+    // Speech bubble while Idle makes it visible until expired, then hides again.
+    b.say("Done", 4.0);
+    assert!(b.frame(4.2, 1920.0).visible);
+    assert!(!b.frame(20.0, 1920.0).visible);
+}
+
+#[test]
+fn dpi_helper_math_across_standard_and_4k_scales() {
+    for (dpi, expected_scale) in [(96.0_f32, 1.0_f32), (144.0, 1.5), (192.0, 2.0), (216.0, 2.25)] {
+        assert!((dpi_scale(dpi) - expected_scale).abs() < 1e-5);
+        let px_w = scale_dip_to_px(700.0, dpi);
+        assert_eq!(px_w, (700.0 * expected_scale).round() as i32);
+        let back = app_px_to_dip(px_w as f32, dpi);
+        assert!((back - 700.0).abs() < 0.5);
+    }
+    // Never scales below 1.0x even if DPI is invalid/0.
+    assert_eq!(dpi_scale(0.0), 1.0);
+    assert_eq!(dpi_scale(48.0), 1.0);
+}
+
+#[test]
+fn tray_event_classification_never_double_fires_under_v4() {
+    const NIN_SELECT: isize = 0x0400;
+    const NIN_KEYSELECT: isize = 0x0401;
+    const WM_CONTEXTMENU: isize = 0x007B;
+    const WM_LBUTTONUP: isize = 0x0202;
+    const WM_RBUTTONUP: isize = 0x0205;
+    const WM_LBUTTONDBLCLK: isize = 0x0203;
+
+    // Semantic v4 events classify cleanly (including with non-zero HIWORD icon ID).
+    assert_eq!(classify_tray_event(NIN_SELECT | (1 << 16)), Some(TrayClickKind::Left));
+    assert_eq!(classify_tray_event(NIN_KEYSELECT), Some(TrayClickKind::Left));
+    assert_eq!(
+        classify_tray_event(WM_CONTEXTMENU | (1 << 16)),
+        Some(TrayClickKind::Right)
+    );
+
+    // Raw mouse-up/double-click messages are ignored under v4 so 1 click = 1 toggle.
+    assert_eq!(classify_tray_event(WM_LBUTTONUP), None);
+    assert_eq!(classify_tray_event(WM_RBUTTONUP), None);
+    assert_eq!(classify_tray_event(WM_LBUTTONDBLCLK), None);
 }

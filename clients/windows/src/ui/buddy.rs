@@ -360,7 +360,7 @@ impl BuddyModel {
             flight: None,
             follow_spring: Spring2D::new(initial_pos, SpringPreset::Follow),
             cursor_pos: initial_pos,
-            follow_cursor: true,
+            follow_cursor: false,
             show_buddy: true,
             speed: FlightSpeed::Normal,
             reduce_motion: false,
@@ -692,9 +692,15 @@ impl BuddyModel {
 
         let bubble = self.bubble.as_ref().and_then(|b| b.sample(t, center.x, monitor_width));
 
+        let idle_hidden = !self.follow_cursor
+            && self.state == BuddyState::Idle
+            && self.flight.is_none()
+            && self.confirm.is_none()
+            && bubble.is_none();
+
         BuddyFrame {
             state: self.state,
-            visible: self.show_buddy,
+            visible: self.show_buddy && !idle_hidden,
             center,
             scale,
             tilt_deg,

@@ -16,18 +16,19 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    MF_STRING, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    MF_STRING, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NULL, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 use crate::ui::draw::{DrawBoard, DrawEventPayload};
 use crate::ui::layout::Rect;
-use crate::ui::theme::{BASE_DPI, Palette, ThemeConfig};
+use crate::ui::theme::{Palette, ThemeConfig};
 use crate::win::d2d::{D2dContext, draw_draw_primitives, read_wic_bitmap_bgra};
 use crate::win::overlay_win::{present_layered_bgra, primary_screen_rect, set_ws_ex_transparent};
+use crate::win::shell_win::{dpi_scale, px_to_dip, window_dpi};
 
 static DRAW_CLASS_ONCE: Once = Once::new();
 const DRAW_CLASS_NAME: windows::core::PCWSTR = w!("FreefallDrawPanel");
@@ -105,10 +106,11 @@ impl DrawPanel {
             .map_err(|e| format!("DrawPanel CreateWindowExW: {e}"))?
         };
 
+        let dpi = window_dpi(hwnd);
         let mut panel = Self {
             hwnd,
             bounds: rect,
-            dpi: BASE_DPI,
+            dpi,
             click_through: true,
             draw_visible,
             hovered_id: None,
@@ -121,8 +123,22 @@ impl DrawPanel {
         self.hwnd
     }
 
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// Logical DIP bounds of this drawing overlay (`0, 0, w_dip, h_dip`).
+    pub fn bounds_dips(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            px_to_dip(self.bounds.w, self.dpi),
+            px_to_dip(self.bounds.h, self.dpi),
+        )
     }
 
     pub fn drain_events(&self) -> Vec<DrawWindowEvent> {
@@ -198,7 +214,10 @@ impl DrawPanel {
 
     /// Right-click context menu (`Erase this drawing`, `Erase drawings in this window`, `Erase all drawings`).
     pub fn show_context_menu(&mut self, board: &mut DrawBoard, screen_pt: POINT, t: f64) -> Vec<DrawEventPayload> {
-        let hit = board.hit_test(f64::from(screen_pt.x), f64::from(screen_pt.y), t);
+        self.dpi = window_dpi(self.hwnd);
+        let hit_x = f64::from(px_to_dip(screen_pt.x as f32 - self.bounds.x, self.dpi));
+        let hit_y = f64::from(px_to_dip(screen_pt.y as f32 - self.bounds.y, self.dpi));
+        let hit = board.hit_test(hit_x, hit_y, t);
         // SAFETY: creates, displays, and destroys a standard Win32 popup menu.
         let choice = unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -218,6 +237,7 @@ impl DrawPanel {
                 self.hwnd,
                 None,
             );
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             cmd.0 as usize
         };
@@ -239,9 +259,10 @@ impl DrawPanel {
 
     /// Renders all active drawings on `board` into a premultiplied BGRA bitmap and presents via `UpdateLayeredWindow`.
     pub fn render(&self, ctx: &D2dContext, board: &DrawBoard, t: f64, theme: ThemeConfig) -> Result<(), String> {
+        let dpi = window_dpi(self.hwnd);
         let w = self.bounds.w.max(1.0) as u32;
         let h = self.bounds.h.max(1.0) as u32;
-        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
+        let (bitmap, rt) = ctx.create_wic_target(w, h, dpi)?;
         let palette = Palette::for_config(theme);
 
         // SAFETY: paired BeginDraw/EndDraw on valid D2D render target.
@@ -306,14 +327,16 @@ fn register_draw_class() {
 unsafe extern "system" fn draw_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(window_dpi(hwnd));
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             push_draw_event(hwnd, DrawWindowEvent::LeftDown { x, y });
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(window_dpi(hwnd));
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             push_draw_event(hwnd, DrawWindowEvent::RightDown { x, y });
             return LRESULT(0);
         }

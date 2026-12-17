@@ -30,6 +30,10 @@ pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // 1920
 pub enum SampleFormat {
     Float32,
     Int16,
+    /// Packed 3-byte little-endian signed 24-bit PCM.
+    Int24,
+    /// 4-byte little-endian signed 32-bit PCM (also handles MSB-aligned 24-in-32).
+    Int32,
 }
 
 /// Describes a linear PCM stream format.
@@ -51,6 +55,8 @@ impl AudioFormat {
         match self.format {
             SampleFormat::Float32 => 4,
             SampleFormat::Int16 => 2,
+            SampleFormat::Int24 => 3,
+            SampleFormat::Int32 => 4,
         }
     }
 
@@ -90,6 +96,45 @@ pub fn downmix_i16_to_mono_f32(samples: &[i16], channels: u16) -> Vec<f32> {
     for frame in samples.chunks_exact(ch) {
         let sum: f32 = frame.iter().map(|&s| s as f32).sum();
         out.push(sum * inv);
+    }
+    out
+}
+
+/// Downmix interleaved packed 24-bit signed little-endian PCM bytes (3 bytes/sample)
+/// to mono `f32` normalized in `[-1.0, 1.0]`.
+pub fn downmix_i24_to_mono_f32(raw: &[u8], channels: u16) -> Vec<f32> {
+    let ch = channels as usize;
+    let frame_bytes = ch.saturating_mul(3);
+    if ch == 0 || raw.len() < frame_bytes {
+        return Vec::new();
+    }
+    let frames = raw.len() / frame_bytes;
+    let inv = 1.0 / ((ch as f64) * 8_388_608.0);
+    let mut out = Vec::with_capacity(frames);
+    for frame in raw.chunks_exact(frame_bytes) {
+        let mut sum = 0.0_f64;
+        for sample in frame.chunks_exact(3) {
+            let s = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
+            sum += s as f64;
+        }
+        out.push((sum * inv) as f32);
+    }
+    out
+}
+
+/// Downmix interleaved `i32` samples (32-bit PCM or MSB-aligned 24-in-32 container)
+/// to mono `f32` normalized in `[-1.0, 1.0]`.
+pub fn downmix_i32_to_mono_f32(samples: &[i32], channels: u16) -> Vec<f32> {
+    let ch = channels as usize;
+    if ch == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    let frames = samples.len() / ch;
+    let inv = 1.0 / ((ch as f64) * 2_147_483_648.0);
+    let mut out = Vec::with_capacity(frames);
+    for frame in samples.chunks_exact(ch) {
+        let sum: f64 = frame.iter().map(|&s| s as f64).sum();
+        out.push((sum * inv) as f32);
     }
     out
 }
@@ -142,7 +187,7 @@ pub fn pcm16le_to_f32(pcm16: &[u8]) -> Vec<f32> {
 }
 
 /// Convert raw little-endian audio bytes in `fmt` (e.g., 48 kHz stereo float32 or
-/// 44.1 kHz stereo float32 from WASAPI) to protocol v1 24 kHz mono PCM16LE bytes.
+/// 24-bit/32-bit integer PCM from WASAPI) to protocol v1 24 kHz mono PCM16LE bytes.
 pub fn convert_to_24k_mono_pcm16(raw: &[u8], fmt: AudioFormat) -> Vec<u8> {
     if raw.is_empty() || fmt.channels == 0 || fmt.sample_rate == 0 {
         return Vec::new();
@@ -167,13 +212,21 @@ pub fn convert_to_24k_mono_pcm16(raw: &[u8], fmt: AudioFormat) -> Vec<u8> {
             }
             downmix_i16_to_mono_f32(&ints, fmt.channels)
         }
+        SampleFormat::Int24 => downmix_i24_to_mono_f32(raw, fmt.channels),
+        SampleFormat::Int32 => {
+            let mut ints = Vec::with_capacity(raw.len() / 4);
+            for chunk in raw.chunks_exact(4) {
+                ints.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            downmix_i32_to_mono_f32(&ints, fmt.channels)
+        }
     };
     let resampled = resample_linear(&mono, fmt.sample_rate, SAMPLE_RATE);
     f32_to_pcm16le(&resampled)
 }
 
 /// Convert protocol v1 24 kHz mono PCM16LE bytes to a WASAPI render endpoint's
-/// mix format (any sample rate, channel count >= 1, Float32 or Int16).
+/// mix format (any sample rate, channel count >= 1, Float32/Int16/Int24/Int32).
 pub fn convert_from_24k_mono_pcm16(pcm16: &[u8], dst: AudioFormat) -> Vec<u8> {
     if pcm16.len() < 2 || dst.channels == 0 || dst.sample_rate == 0 {
         return Vec::new();
@@ -200,6 +253,31 @@ pub fn convert_from_24k_mono_pcm16(pcm16: &[u8], dst: AudioFormat) -> Vec<u8> {
             let mut out = Vec::with_capacity(resampled.len() * ch * 2);
             for &s in &resampled {
                 let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                let bytes = v.to_le_bytes();
+                for _ in 0..ch {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            out
+        }
+        SampleFormat::Int24 => {
+            let mut out = Vec::with_capacity(resampled.len() * ch * 3);
+            for &s in &resampled {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let v = (clamped as f64 * 8_388_607.0).round() as i32;
+                let le = v.to_le_bytes();
+                let bytes = [le[0], le[1], le[2]];
+                for _ in 0..ch {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            out
+        }
+        SampleFormat::Int32 => {
+            let mut out = Vec::with_capacity(resampled.len() * ch * 4);
+            for &s in &resampled {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let v = (clamped as f64 * 2_147_483_647.0).round() as i32;
                 let bytes = v.to_le_bytes();
                 for _ in 0..ch {
                     out.extend_from_slice(&bytes);
@@ -235,6 +313,8 @@ pub fn parse_wav_to_24k_mono_pcm16(wav: &[u8]) -> Result<Vec<u8>, String> {
             let bits = u16::from_le_bytes([body[14], body[15]]);
             let sample_format = match (audio_fmt, bits) {
                 (1, 16) => SampleFormat::Int16,
+                (1, 24) => SampleFormat::Int24,
+                (1, 32) => SampleFormat::Int32,
                 (3, 32) => SampleFormat::Float32,
                 _ => return Err(format!("unsupported WAV format tag {audio_fmt} / {bits} bits")),
             };
@@ -391,6 +471,93 @@ pub enum MicAccessStatus {
     Granted,
     Denied,
     Unavailable(String),
+}
+
+/// Windows Settings deep-link URI for Microphone privacy permissions.
+pub const WINDOWS_MIC_PRIVACY_URI: &str = "ms-settings:privacy-microphone";
+
+/// Windows CapabilityAccessManager ConsentStore microphone privacy state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicPrivacyPolicy {
+    Allowed,
+    DeniedByUser,
+    DeniedByPolicy,
+    Unknown,
+}
+
+/// Detailed microphone probe result for Onboarding and Settings > Voice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicProbeReport {
+    pub status: MicAccessStatus,
+    pub privacy: MicPrivacyPolicy,
+    pub default_device_name: Option<String>,
+    pub device_count: usize,
+    pub summary: String,
+}
+
+/// Result of a short live microphone capture test (Settings > Voice "Test Mic").
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicTestResult {
+    /// Peak perceptual RMS level in `[0.0, 1.0]` observed during the test window.
+    pub peak_rms: f32,
+    /// True if every captured packet was marked silent (`AUDCLNT_BUFFERFLAGS_SILENT`) or had zero audio.
+    pub all_silent: bool,
+    /// Number of audio packets received during the test window.
+    pub packet_count: usize,
+}
+
+/// Parse a Windows ConsentStore `Value` registry string (`"Allow"` / `"Deny"`).
+pub fn parse_consent_store_value(val: Option<&str>) -> MicPrivacyPolicy {
+    match val.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("allow") => MicPrivacyPolicy::Allowed,
+        Some(s) if s.eq_ignore_ascii_case("deny") => MicPrivacyPolicy::DeniedByUser,
+        _ => MicPrivacyPolicy::Unknown,
+    }
+}
+
+/// Build a concise human-readable summary for [`MicProbeReport`].
+pub fn format_mic_probe_summary(
+    status: &MicAccessStatus,
+    privacy: &MicPrivacyPolicy,
+    default_device_name: Option<&str>,
+    device_count: usize,
+    sample_rate_hz: Option<u32>,
+) -> String {
+    match status {
+        MicAccessStatus::Denied => match privacy {
+            MicPrivacyPolicy::DeniedByPolicy => {
+                "Blocked by Windows Privacy Policy — click Allow Microphone".to_string()
+            }
+            _ => "Blocked in Windows Privacy — click Allow Microphone".to_string(),
+        },
+        MicAccessStatus::Granted => {
+            let name = default_device_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Default Microphone");
+            if let Some(hz) = sample_rate_hz
+                && hz > 0
+            {
+                let rate = if hz % 1000 == 0 {
+                    format!("{} kHz", hz / 1000)
+                } else {
+                    format!("{:.1} kHz", hz as f32 / 1000.0)
+                };
+                format!("Ready: {name} ({rate})")
+            } else {
+                format!("Ready: {name}")
+            }
+        }
+        MicAccessStatus::Unavailable(reason) => {
+            if device_count == 0 {
+                "No microphone found".to_string()
+            } else if reason.trim().is_empty() {
+                "Microphone unavailable".to_string()
+            } else {
+                format!("Microphone unavailable: {}", reason.trim())
+            }
+        }
+    }
 }
 
 /// OS microphone capture backend emitting 24 kHz mono PCM16LE chunks.
@@ -1201,5 +1368,212 @@ mod tests {
         assert_eq!(ptt.update(Modifiers::CTRL, true), PttTransition::Pressed);
         assert_eq!(ptt.update(Modifiers::CTRL, true), PttTransition::Unchanged);
         assert_eq!(ptt.update(Modifiers::CTRL, false), PttTransition::Released);
+    }
+
+    #[test]
+    fn convert_int24_stereo_and_mono_48k_to_24k_pcm16_rms_accurate() {
+        assert_eq!(
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int24,
+            }
+            .bytes_per_sample(),
+            3
+        );
+        // 40 ms at 48 kHz = 1920 frames -> 960 samples at 24 kHz mono = 1920 bytes.
+        let frames = 1920usize;
+        let amp = 0.5_f64;
+        let mut raw_stereo = Vec::with_capacity(frames * 2 * 3);
+        let mut raw_mono = Vec::with_capacity(frames * 3);
+        for i in 0..frames {
+            let t = i as f64 / 48_000.0;
+            let sample = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * amp;
+            let s24 = (sample * 8_388_607.0).round() as i32;
+            let le = s24.to_le_bytes();
+            let b3 = [le[0], le[1], le[2]];
+            raw_stereo.extend_from_slice(&b3); // L
+            raw_stereo.extend_from_slice(&b3); // R
+            raw_mono.extend_from_slice(&b3);
+        }
+
+        let pcm_stereo = convert_to_24k_mono_pcm16(
+            &raw_stereo,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int24,
+            },
+        );
+        let pcm_mono = convert_to_24k_mono_pcm16(
+            &raw_mono,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 1,
+                format: SampleFormat::Int24,
+            },
+        );
+        assert_eq!(pcm_stereo.len(), CHUNK_BYTES);
+        assert_eq!(pcm_mono.len(), CHUNK_BYTES);
+
+        // Expected RMS of 0.5-amplitude sine wave is 0.5 / sqrt(2) ≈ 0.35355.
+        let expected_rms = (amp / 2.0_f64.sqrt()) as f32;
+        let rms_s = rms_raw(&pcm_stereo);
+        let rms_m = rms_raw(&pcm_mono);
+        assert!(
+            (rms_s - expected_rms).abs() < 0.01,
+            "stereo Int24 RMS {rms_s} != expected {expected_rms}"
+        );
+        assert!(
+            (rms_m - expected_rms).abs() < 0.01,
+            "mono Int24 RMS {rms_m} != expected {expected_rms}"
+        );
+
+        // Round-trip back to 48 kHz stereo Int24 render format.
+        let rendered = convert_from_24k_mono_pcm16(
+            &pcm_mono,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int24,
+            },
+        );
+        assert_eq!(rendered.len(), frames * 2 * 3);
+    }
+
+    #[test]
+    fn convert_int32_and_24_in_32_stereo_mono_48k_to_24k_pcm16() {
+        assert_eq!(
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int32,
+            }
+            .bytes_per_sample(),
+            4
+        );
+        let frames = 1920usize;
+        let amp = 0.5_f64;
+        let mut raw_stereo_i32 = Vec::with_capacity(frames * 2 * 4);
+        let mut raw_mono_24_in_32 = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let t = i as f64 / 48_000.0;
+            let sample = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * amp;
+            let s32 = (sample * 2_147_483_647.0).round() as i32;
+            raw_stereo_i32.extend_from_slice(&s32.to_le_bytes()); // L
+            raw_stereo_i32.extend_from_slice(&s32.to_le_bytes()); // R
+            // 24-in-32 container: 24-bit signed value MSB-aligned (shifted left by 8).
+            let s24_in_32 = ((sample * 8_388_607.0).round() as i32) << 8;
+            raw_mono_24_in_32.extend_from_slice(&s24_in_32.to_le_bytes());
+        }
+
+        let pcm_stereo = convert_to_24k_mono_pcm16(
+            &raw_stereo_i32,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int32,
+            },
+        );
+        let pcm_24_in_32 = convert_to_24k_mono_pcm16(
+            &raw_mono_24_in_32,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 1,
+                format: SampleFormat::Int32,
+            },
+        );
+        assert_eq!(pcm_stereo.len(), CHUNK_BYTES);
+        assert_eq!(pcm_24_in_32.len(), CHUNK_BYTES);
+
+        let expected_rms = (amp / 2.0_f64.sqrt()) as f32;
+        assert!((rms_raw(&pcm_stereo) - expected_rms).abs() < 0.01);
+        assert!((rms_raw(&pcm_24_in_32) - expected_rms).abs() < 0.01);
+
+        // Round-trip back to 48 kHz stereo Int32 render format.
+        let rendered = convert_from_24k_mono_pcm16(
+            &pcm_stereo,
+            AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                format: SampleFormat::Int32,
+            },
+        );
+        assert_eq!(rendered.len(), frames * 2 * 4);
+    }
+
+    #[test]
+    fn parse_consent_store_value_handles_allow_deny_case_and_none() {
+        assert_eq!(parse_consent_store_value(Some("Allow")), MicPrivacyPolicy::Allowed);
+        assert_eq!(parse_consent_store_value(Some("allow")), MicPrivacyPolicy::Allowed);
+        assert_eq!(parse_consent_store_value(Some("  ALLOW  ")), MicPrivacyPolicy::Allowed);
+        assert_eq!(parse_consent_store_value(Some("Deny")), MicPrivacyPolicy::DeniedByUser);
+        assert_eq!(parse_consent_store_value(Some("deny")), MicPrivacyPolicy::DeniedByUser);
+        assert_eq!(parse_consent_store_value(Some("DENY")), MicPrivacyPolicy::DeniedByUser);
+        assert_eq!(parse_consent_store_value(None), MicPrivacyPolicy::Unknown);
+        assert_eq!(parse_consent_store_value(Some("")), MicPrivacyPolicy::Unknown);
+        assert_eq!(parse_consent_store_value(Some("Prompt")), MicPrivacyPolicy::Unknown);
+    }
+
+    #[test]
+    fn mic_probe_report_formatting_and_privacy_uri() {
+        assert_eq!(WINDOWS_MIC_PRIVACY_URI, "ms-settings:privacy-microphone");
+
+        let ready = format_mic_probe_summary(
+            &MicAccessStatus::Granted,
+            &MicPrivacyPolicy::Allowed,
+            Some("HyperX SoloCast"),
+            2,
+            Some(24_000),
+        );
+        assert_eq!(ready, "Ready: HyperX SoloCast (24 kHz)");
+
+        let ready_441 = format_mic_probe_summary(
+            &MicAccessStatus::Granted,
+            &MicPrivacyPolicy::Allowed,
+            Some("USB Mic"),
+            1,
+            Some(44_100),
+        );
+        assert_eq!(ready_441, "Ready: USB Mic (44.1 kHz)");
+
+        let denied_user = format_mic_probe_summary(
+            &MicAccessStatus::Denied,
+            &MicPrivacyPolicy::DeniedByUser,
+            Some("HyperX SoloCast"),
+            1,
+            None,
+        );
+        assert_eq!(denied_user, "Blocked in Windows Privacy — click Allow Microphone");
+
+        let denied_policy = format_mic_probe_summary(
+            &MicAccessStatus::Denied,
+            &MicPrivacyPolicy::DeniedByPolicy,
+            None,
+            1,
+            None,
+        );
+        assert_eq!(
+            denied_policy,
+            "Blocked by Windows Privacy Policy — click Allow Microphone"
+        );
+
+        let no_mic = format_mic_probe_summary(
+            &MicAccessStatus::Unavailable("no default microphone".into()),
+            &MicPrivacyPolicy::Allowed,
+            None,
+            0,
+            None,
+        );
+        assert_eq!(no_mic, "No microphone found");
+
+        let report = MicProbeReport {
+            status: MicAccessStatus::Granted,
+            privacy: MicPrivacyPolicy::Allowed,
+            default_device_name: Some("HyperX SoloCast".into()),
+            device_count: 1,
+            summary: ready.clone(),
+        };
+        assert_eq!(report.summary, "Ready: HyperX SoloCast (24 kHz)");
     }
 }
