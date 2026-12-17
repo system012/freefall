@@ -3764,7 +3764,7 @@ fn draw_settings_voice(
     )?;
 
     // Active device subtitle + clickable Switch Mic button (macOS microphone picker parity).
-    let show_mic_switch = state.mic_devices.len() > 1;
+    let show_mic_switch = !state.mic_devices.is_empty();
     let device_line = if !state.selected_mic_name.is_empty() {
         if show_mic_switch {
             format!("Mic: {} ({} active)", state.selected_mic_name, state.mic_devices.len())
