@@ -5,12 +5,14 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -387,6 +389,206 @@ unsafe fn activate_and_init_capture_client(
     Ok((client, fmt))
 }
 
+/// Virtual device ID for the built-in LAN iPhone / Phone Microphone bridge.
+pub const PHONE_MIC_DEVICE_ID: &str = "__phone_mic__";
+/// Display name for the virtual LAN Phone Microphone in Settings > Voice.
+pub const PHONE_MIC_DEVICE_NAME: &str = "iPhone / Phone Mic (LAN)";
+/// Default HTTPS+WSS port for Safari on the local network.
+pub const PHONE_MIC_PORT: u16 = 7339;
+/// Default loopback-only TCP bridge port between `freefall.audio.phone_mic` and `freefall-app`.
+pub const PHONE_MIC_BRIDGE_PORT: u16 = 7340;
+
+const TAG_AUDIO_PCM: u8 = 0x01;
+const TAG_PHONE_TOGGLE_ON: u8 = 0x02;
+const TAG_PHONE_TOGGLE_OFF: u8 = 0x03;
+const TAG_PHONE_STATUS: u8 = 0x04;
+const TAG_PC_START: u8 = 0x10;
+const TAG_PC_STOP: u8 = 0x11;
+
+/// Detect the PC's primary LAN IPv4 address and format the Phone Mic HTTPS URL.
+pub fn phone_mic_lan_url() -> String {
+    let ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("192.0.2.1:80")?;
+            s.local_addr()
+        })
+        .ok()
+        .map(|a| a.ip().to_string())
+        .filter(|ip| !ip.starts_with("127."))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    format!("https://{ip}:{PHONE_MIC_PORT}")
+}
+
+/// Control/status events emitted by [`PhoneMicServer`] for the UI loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneMicEvent {
+    Connected,
+    Disconnected,
+    Toggle(bool),
+}
+
+/// Shared handle passed to [`WasapiCapture`] when `PHONE_MIC_DEVICE_ID` is selected.
+#[derive(Clone)]
+pub struct PhoneMicHandle {
+    capturing: Arc<AtomicBool>,
+    chunks: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    cmd_tx: Sender<bool>,
+}
+
+/// Manages the bundled Python `freefall.audio.phone_mic` HTTPS+WSS server and
+/// its loopback TCP bridge on `127.0.0.1:7340`.
+pub struct PhoneMicServer {
+    url: String,
+    child: Option<Child>,
+    shutdown: Arc<AtomicBool>,
+    events_rx: Receiver<PhoneMicEvent>,
+    handle: PhoneMicHandle,
+}
+
+impl PhoneMicServer {
+    pub fn start(exe: &Path) -> Result<Self, String> {
+        let python = crate::brain::bundled_python(exe)
+            .ok_or_else(|| "Bundled Python not found for Phone Mic server".to_string())?;
+        let url = phone_mic_lan_url();
+        let mut cmd = Command::new(&python);
+        cmd.args([
+            "-I",
+            "-B",
+            "-m",
+            "freefall.audio.phone_mic",
+            "--port",
+            &PHONE_MIC_PORT.to_string(),
+            "--bridge-port",
+            &PHONE_MIC_BRIDGE_PORT.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start Phone Mic server: {e}"))?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let capturing = Arc::new(AtomicBool::new(false));
+        let chunks = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::new()));
+        let (events_tx, events_rx) = mpsc::channel::<PhoneMicEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<bool>();
+
+        let sd = Arc::clone(&shutdown);
+        let cap = Arc::clone(&capturing);
+        let q = Arc::clone(&chunks);
+        let _ = thread::Builder::new()
+            .name("freefall-phone-mic-bridge".into())
+            .spawn(move || {
+                let addr: SocketAddr = ([127, 0, 0, 1], PHONE_MIC_BRIDGE_PORT).into();
+                while !sd.load(Ordering::Relaxed) {
+                    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+                        thread::sleep(Duration::from_millis(250));
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = stream.set_nodelay(true);
+                    let mut writer = stream.try_clone().ok();
+                    while !sd.load(Ordering::Relaxed) {
+                        while let Ok(start_flag) = cmd_rx.try_recv() {
+                            if let Some(w) = writer.as_mut() {
+                                let tag = if start_flag { TAG_PC_START } else { TAG_PC_STOP };
+                                let frame = [0u8, 0, 0, 0, tag];
+                                if w.write_all(&frame).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        let mut hdr = [0u8; 5];
+                        match stream.read_exact(&mut hdr) {
+                            Ok(()) => {
+                                let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                                let tag = hdr[4];
+                                if len > 1_048_576 {
+                                    break;
+                                }
+                                let mut payload = vec![0u8; len];
+                                if len > 0 && stream.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                match tag {
+                                    TAG_AUDIO_PCM => {
+                                        if cap.load(Ordering::Relaxed)
+                                            && !payload.is_empty()
+                                            && let Ok(mut guard) = q.lock()
+                                        {
+                                            if guard.len() > 250 {
+                                                guard.pop_front();
+                                            }
+                                            guard.push_back(payload);
+                                        }
+                                    }
+                                    TAG_PHONE_TOGGLE_ON => {
+                                        let _ = events_tx.send(PhoneMicEvent::Toggle(true));
+                                    }
+                                    TAG_PHONE_TOGGLE_OFF => {
+                                        let _ = events_tx.send(PhoneMicEvent::Toggle(false));
+                                    }
+                                    TAG_PHONE_STATUS => {
+                                        if payload == b"connected" {
+                                            let _ = events_tx.send(PhoneMicEvent::Connected);
+                                        } else {
+                                            let _ = events_tx.send(PhoneMicEvent::Disconnected);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+
+        Ok(Self {
+            url,
+            child: Some(child),
+            shutdown,
+            events_rx,
+            handle: PhoneMicHandle {
+                capturing,
+                chunks,
+                cmd_tx,
+            },
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn handle(&self) -> PhoneMicHandle {
+        self.handle.clone()
+    }
+
+    pub fn drain_events(&self) -> Vec<PhoneMicEvent> {
+        self.events_rx.try_iter().collect()
+    }
+}
+
+impl Drop for PhoneMicServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.handle.capturing.store(false, Ordering::Relaxed);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Enumerate active Windows audio capture endpoints (microphones) for Onboarding & Settings.
 pub fn list_capture_devices() -> Result<Vec<AudioDeviceInfo>, String> {
     let _com = ComGuard::init();
@@ -401,7 +603,7 @@ pub fn list_capture_devices() -> Result<Vec<AudioDeviceInfo>, String> {
             .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
             .map_err(|e| format!("WASAPI EnumAudioEndpoints: {e}"))?;
         let count = collection.GetCount().map_err(|e| format!("WASAPI GetCount: {e}"))?;
-        let mut devices = Vec::with_capacity(count as usize);
+        let mut devices = Vec::with_capacity(count as usize + 1);
         for i in 0..count {
             let Ok(dev) = collection.Item(i) else { continue };
             let Ok(id) = device_id_string(&dev) else { continue };
@@ -409,6 +611,11 @@ pub fn list_capture_devices() -> Result<Vec<AudioDeviceInfo>, String> {
             let name = device_friendly_name(&dev, i, is_default);
             devices.push(AudioDeviceInfo { id, name, is_default });
         }
+        devices.push(AudioDeviceInfo {
+            id: PHONE_MIC_DEVICE_ID.to_string(),
+            name: PHONE_MIC_DEVICE_NAME.to_string(),
+            is_default: false,
+        });
         Ok(devices)
     }
 }
@@ -610,17 +817,40 @@ pub struct WasapiCapture {
     rx: Option<Receiver<Vec<u8>>>,
     err_rx: Option<Receiver<String>>,
     worker: Option<JoinHandle<()>>,
+    phone_bridge: Option<PhoneMicHandle>,
+    phone_active: bool,
 }
 
 impl WasapiCapture {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Attach or detach the LAN Phone Microphone bridge handle.
+    pub fn set_phone_mic(&mut self, handle: Option<PhoneMicHandle>) {
+        if handle.is_none() && self.phone_active {
+            self.phone_active = false;
+        }
+        self.phone_bridge = handle;
+    }
 }
 
 impl AudioCaptureBackend for WasapiCapture {
     fn start(&mut self, device_id: Option<&str>) -> Result<(), String> {
         if self.is_running() {
+            return Ok(());
+        }
+        if device_id == Some(PHONE_MIC_DEVICE_ID) {
+            let Some(bridge) = self.phone_bridge.as_ref() else {
+                return Err("Phone Mic server is not running — select iPhone / Phone Mic (LAN) in Settings > Voice"
+                    .to_string());
+            };
+            if let Ok(mut q) = bridge.chunks.lock() {
+                q.clear();
+            }
+            bridge.capturing.store(true, Ordering::Relaxed);
+            let _ = bridge.cmd_tx.send(true);
+            self.phone_active = true;
             return Ok(());
         }
         if matches!(
@@ -739,6 +969,14 @@ impl AudioCaptureBackend for WasapiCapture {
     }
 
     fn stop(&mut self) {
+        if self.phone_active {
+            self.phone_active = false;
+            if let Some(bridge) = self.phone_bridge.as_ref() {
+                bridge.capturing.store(false, Ordering::Relaxed);
+                let _ = bridge.cmd_tx.send(false);
+            }
+            return;
+        }
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -749,6 +987,14 @@ impl AudioCaptureBackend for WasapiCapture {
     }
 
     fn drain_chunks(&mut self) -> Vec<Vec<u8>> {
+        if self.phone_active {
+            return self
+                .phone_bridge
+                .as_ref()
+                .and_then(|b| b.chunks.lock().ok())
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+        }
         match self.rx.as_ref() {
             Some(rx) => rx.try_iter().collect(),
             None => Vec::new(),
@@ -756,7 +1002,7 @@ impl AudioCaptureBackend for WasapiCapture {
     }
 
     fn is_running(&self) -> bool {
-        self.worker.as_ref().is_some_and(|h| !h.is_finished())
+        self.phone_active || self.worker.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     fn take_error(&mut self) -> Option<String> {

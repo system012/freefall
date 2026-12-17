@@ -158,9 +158,9 @@ mod gui {
     };
     use freefall_windows::win;
     use freefall_windows::win::audio::{
-        WasapiCapture, WasapiPlayback, WinRtSpeechTts, list_capture_devices, open_microphone_privacy_settings,
-        pcm16_duration_secs, probe_microphone_detail, sample_microphone_peak_rms, synthesize_openai_tts_pcm16,
-        synthesize_winrt_tts_pcm16,
+        PHONE_MIC_DEVICE_ID, PhoneMicEvent, PhoneMicServer, WasapiCapture, WasapiPlayback, WinRtSpeechTts,
+        list_capture_devices, open_microphone_privacy_settings, pcm16_duration_secs, probe_microphone_detail,
+        sample_microphone_peak_rms, synthesize_openai_tts_pcm16, synthesize_winrt_tts_pcm16,
     };
     use freefall_windows::win::d2d::{
         CommandBarVisualState, D2dContext, HistoryVisualState, OnboardingVisualState, PopoverVisualState,
@@ -1620,6 +1620,10 @@ mod gui {
         let mut mic_state = MicUiState::default();
         let mut ob_permissions = probe_onboarding_permissions(&mut mic_state, bridge.settings.microphone_id.as_deref());
         let mut mic_btn_hold_start: Option<Instant> = None;
+        let mut ptt_press_start: Option<Instant> = None;
+        let mut phone_mic_server: Option<PhoneMicServer> = None;
+        let mut phone_mic_failed = false;
+        let current_exe_path = std::env::current_exe().unwrap_or_default();
         let mut hotkey_status = probe_hotkey_conflicts(&bridge.settings);
         let mut running_apps = probe_running_apps();
         let mut update_status = "Click Check for Updates to query signed GitHub releases.".to_string();
@@ -1828,10 +1832,84 @@ mod gui {
                 }
             }
 
-            // 3. Push-to-Talk hold/release edge detection (`Ctrl+Space`).
+            // 2b. Manage LAN Phone Microphone server & sync iPhone toggle events.
+            let want_phone_mic = bridge.settings.microphone_id.as_deref() == Some(PHONE_MIC_DEVICE_ID);
+            if want_phone_mic {
+                if phone_mic_server.is_none() && !phone_mic_failed {
+                    match PhoneMicServer::start(&current_exe_path) {
+                        Ok(srv) => {
+                            let url = srv.url().to_string();
+                            voice.capture.set_phone_mic(Some(srv.handle()));
+                            mic_state.privacy_denied = false;
+                            mic_state.status = format!("Phone Mic: open {url} on iPhone Safari");
+                            bridge.last_answer = Some(format!(
+                                "Phone Mic active — open {url} on iPhone Safari (accept the local certificate once), then tap to talk."
+                            ));
+                            phone_mic_server = Some(srv);
+                        }
+                        Err(err) => {
+                            phone_mic_failed = true;
+                            mic_state.status = err.clone();
+                            bridge.last_answer = Some(err);
+                        }
+                    }
+                }
+            } else {
+                phone_mic_failed = false;
+                if phone_mic_server.is_some() {
+                    voice.capture.set_phone_mic(None);
+                    phone_mic_server = None;
+                }
+            }
+            if let Some(srv) = phone_mic_server.as_ref() {
+                let url = srv.url().to_string();
+                for pev in srv.drain_events() {
+                    match pev {
+                        PhoneMicEvent::Connected => {
+                            mic_state.status = format!("iPhone connected ({url})");
+                        }
+                        PhoneMicEvent::Disconnected => {
+                            mic_state.status = format!("Phone Mic: open {url} on iPhone Safari");
+                        }
+                        PhoneMicEvent::Toggle(true) => {
+                            if !voice.capture.is_running() && matches!(session_status, SessionStatus::Connected) {
+                                match voice.on_ptt_press() {
+                                    Ok(acts) => {
+                                        ptt_press_start = None;
+                                        dispatch_voice_actions(acts, &ui_to_session);
+                                        if !bridge.settings.follow_cursor {
+                                            bridge.buddy.set_cursor(Point2D::new(
+                                                f64::from(overlay.bounds_dips().w) * 0.5,
+                                                92.0,
+                                            ));
+                                        }
+                                        bridge.buddy.set_state(BuddyState::Listening, None, now);
+                                    }
+                                    Err(err) => handle_mic_error(err, &mut mic_state, &mut bridge, now),
+                                }
+                            }
+                        }
+                        PhoneMicEvent::Toggle(false) => {
+                            if voice.capture.is_running() {
+                                ptt_press_start = None;
+                                let acts = voice.on_ptt_release();
+                                dispatch_voice_actions(acts, &ui_to_session);
+                                bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Push-to-Talk hold/release & tap-to-toggle edge detection (`Ctrl+Space`).
             match ptt_watcher.poll() {
                 PttTransition::Pressed => {
-                    if !matches!(session_status, SessionStatus::Connected) {
+                    if voice.capture.is_running() {
+                        ptt_press_start = None;
+                        let acts = voice.on_ptt_release();
+                        dispatch_voice_actions(acts, &ui_to_session);
+                        bridge.buddy.set_state(BuddyState::Thinking, None, now);
+                    } else if !matches!(session_status, SessionStatus::Connected) {
                         bridge.last_answer = Some(format!(
                             "Brain not connected yet — wait for Ready ({})",
                             session_status_brief(&session_status)
@@ -1842,6 +1920,7 @@ mod gui {
                     } else {
                         match voice.on_ptt_press() {
                             Ok(acts) => {
+                                ptt_press_start = Some(Instant::now());
                                 dispatch_voice_actions(acts, &ui_to_session);
                                 if !bridge.settings.follow_cursor {
                                     bridge
@@ -1855,7 +1934,10 @@ mod gui {
                     }
                 }
                 PttTransition::Released => {
-                    if voice.capture.is_running() {
+                    if let Some(started) = ptt_press_start.take()
+                        && started.elapsed() >= Duration::from_millis(350)
+                        && voice.capture.is_running()
+                    {
                         let acts = voice.on_ptt_release();
                         dispatch_voice_actions(acts, &ui_to_session);
                         bridge.buddy.set_state(BuddyState::Thinking, None, now);
