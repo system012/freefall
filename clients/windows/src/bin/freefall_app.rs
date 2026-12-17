@@ -2964,8 +2964,8 @@ mod gui {
                 cb_pos_key,
                 theme,
             );
-            let cb_anim_due = (mic_listening || is_active)
-                && last_cb_render.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+            let cb_anim_due =
+                (mic_listening || is_active) && last_cb_render.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
             if command_bar.is_visible() && (last_cb_render.is_none() || cb_sig != last_cb_sig || cb_anim_due) {
                 let cb_state = CommandBarVisualState {
                     input_text: command_bar_text.clone(),

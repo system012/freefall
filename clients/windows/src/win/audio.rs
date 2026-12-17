@@ -320,16 +320,7 @@ unsafe fn activate_and_init_capture_client(
         cbSize: 0,
     };
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    match unsafe {
-        auto_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            BUFFER_DURATION_HNS,
-            0,
-            &proto_wf,
-            None,
-        )
-    } {
+    match unsafe { auto_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_DURATION_HNS, 0, &proto_wf, None) } {
         Ok(()) => return Ok((auto_client, AudioFormat::PROTOCOL_PCM16)),
         Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
         Err(_) => {
