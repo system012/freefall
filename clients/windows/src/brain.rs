@@ -42,6 +42,9 @@ pub struct BrainLaunchOptions {
     pub stt_language: Option<String>,
     pub live_provider: Option<String>,
     pub tts: Option<String>,
+    /// Optional owner secret passed to the brain via `FREEFALL_OWNER_TOKEN` so
+    /// the launching desktop app can prove ownership (required for Drive mode).
+    pub owner_token: Option<String>,
 }
 
 /// The brain command `freefall-brain.cmd` runs, on `addr`.
@@ -80,9 +83,13 @@ pub fn command_with_options(python: &Path, addr: SocketAddr, opts: &BrainLaunchO
     }
     // The brain exits when its stdin closes: when this client exits,
     // even if it crashes, so no brain outlives the run.
-    cmd.env("FREEFALL_EXIT_WITH_APP", "1")
-        // A brain given an owner token serves only the app holding it.
-        .env_remove("FREEFALL_OWNER_TOKEN");
+    cmd.env("FREEFALL_EXIT_WITH_APP", "1");
+    // A brain given an owner token serves only the app holding it.
+    if let Some(tok) = opts.owner_token.as_deref().map(str::trim).filter(|s| s.len() >= 32) {
+        cmd.env("FREEFALL_OWNER_TOKEN", tok);
+    } else {
+        cmd.env_remove("FREEFALL_OWNER_TOKEN");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -364,6 +371,7 @@ mod tests {
             stt_language: Some("  en  ".into()),
             live_provider: Some("openai-realtime:gpt-realtime-2.1".into()),
             tts: Some("openai:gpt-4o-mini-tts".into()),
+            owner_token: None,
         };
         let cmd = command_with_creds_and_options(Path::new("python.exe"), addr, &store, &|_| false, &opts);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -405,6 +413,7 @@ mod tests {
             stt_language: None,
             live_provider: Some("  ".into()),
             tts: Some("".into()),
+            owner_token: None,
         };
         let cmd_blank = command_with_options(Path::new("python.exe"), addr, &blank);
         let blank_args: Vec<_> = cmd_blank.get_args().map(|a| a.to_string_lossy().into_owned()).collect();

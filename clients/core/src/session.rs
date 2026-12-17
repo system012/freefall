@@ -6,7 +6,8 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -48,6 +49,9 @@ pub struct ClientConfig {
     /// Optional `"app_notes"` flag in `session.create` (`Some(false)` prevents
     /// per-app notes from being sent to the model).
     pub app_notes: Option<bool>,
+    /// Optional owner secret shared with a brain process started by this app.
+    /// Never sent on the wire: used to compute a per-session HMAC-SHA256 proof.
+    pub owner_token: Option<String>,
 }
 
 impl ClientConfig {
@@ -65,6 +69,7 @@ impl ClientConfig {
             enable_draw_visible: false,
             confirmations: None,
             app_notes: None,
+            owner_token: None,
         }
     }
 }
@@ -347,6 +352,21 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
+        let (owner_nonce, owner_proof, expected_brain_proof) = match self
+            .cfg
+            .owner_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 32)
+        {
+            Some(tok) => {
+                let nonce = next_owner_nonce();
+                let app_proof = owner_proof_hex(tok, OWNER_APP_ROLE, &nonce);
+                let brain_proof = owner_proof_hex(tok, OWNER_BRAIN_ROLE, &nonce);
+                (Some(nonce), Some(app_proof), Some(brain_proof))
+            }
+            None => (None, None, None),
+        };
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
@@ -364,11 +384,18 @@ impl<T: Transport> Client<T> {
             confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
             app_notes: self.cfg.app_notes,
+            owner_nonce,
+            owner_proof,
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
+                if let Some(expected) = expected_brain_proof.as_deref()
+                    && c.owner_proof.as_deref() != Some(expected)
+                {
+                    return Err("brain failed owner verification".into());
+                }
                 return Ok(c);
             }
         }
@@ -775,7 +802,8 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        let bound_for_mode = target.is_some() || matches!(&line, Line::Open { .. });
+        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, bound_for_mode)?;
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -1037,6 +1065,20 @@ impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
     }
+}
+
+fn next_owner_nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mut seed = [0u8; 28];
+    seed[..8].copy_from_slice(&seq.to_le_bytes());
+    seed[8..24].copy_from_slice(&nanos.to_le_bytes());
+    seed[24..28].copy_from_slice(&pid.to_le_bytes());
+    hex_lower(&sha256(&seed))
 }
 
 #[cfg(test)]

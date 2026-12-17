@@ -330,8 +330,42 @@ mod gui {
         tts_engine: TtsEngine,
         capture_scope: CaptureScopeSetting,
         brain_opts: BrainLaunchOptions,
+        owner_token: String,
         started_brain: Option<StartedBrain>,
         need_brain_start: bool,
+    }
+
+    fn generate_owner_token() -> String {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let mut bytes = [0u8; 32];
+        // SAFETY: fills `bytes` using the Windows system-preferred CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let mut seed = [0u8; 20];
+            seed[..16].copy_from_slice(&nanos.to_le_bytes());
+            seed[16..20].copy_from_slice(&std::process::id().to_le_bytes());
+            bytes = freefall_client_core::protocol::sha256(&seed);
+        }
+        freefall_client_core::protocol::hex_lower(&bytes)
     }
 
     fn stop_brain_for_restart(st: &mut WorkerConfigState, ui_tx: &Sender<SessionToUi>) {
@@ -391,6 +425,7 @@ mod gui {
             tts_engine,
             capture_scope,
             brain_opts,
+            owner_token: generate_owner_token(),
             started_brain: None,
             need_brain_start: auto_start_brain,
         };
@@ -401,6 +436,7 @@ mod gui {
                 st.need_brain_start = false;
                 let _ = ui_tx.send(SessionToUi::Status(SessionStatus::Connecting));
                 if st.auto_start_brain {
+                    st.brain_opts.owner_token = Some(st.owner_token.clone());
                     match brain::ensure_with_options(&st.brain_url, &exe, Duration::from_secs(45), &st.brain_opts) {
                         Ok(started) => {
                             st.started_brain = started;
@@ -492,6 +528,7 @@ mod gui {
             cfg.enable_draw_visible = st.draw_visible;
             cfg.confirmations = Some(st.confirmations);
             cfg.app_notes = Some(true);
+            cfg.owner_token = st.started_brain.as_ref().map(|_| st.owner_token.clone());
 
             let mut client = Client::new(cfg, transport, backends);
             client.set_opener(Box::new(win::open::WinOpener));

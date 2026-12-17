@@ -824,6 +824,15 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
         json!("bad_command: this client cannot open apps or folders yet")
     );
     assert!(h.posted.borrow().is_empty());
+
+    // In Background mode without a bound target, `open` still reaches the opener
+    // (instead of failing with `no_target_app`).
+    let (mut c, mut brain, _) = session(Mode::Background, false);
+    let r = command(&mut brain, &mut c, open("Notepad", "background"));
+    assert_eq!(
+        r[0]["error"],
+        json!("bad_command: this client cannot open apps or folders yet")
+    );
 }
 
 #[test]

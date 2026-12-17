@@ -470,6 +470,7 @@ pub fn format_brain_launch_options(settings: &AppSettings) -> crate::brain::Brai
             .map(|s| s.to_ascii_lowercase()),
         live_provider,
         tts,
+        owner_token: None,
     }
 }
 

@@ -7,7 +7,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use freefall_client_core::backend::SystemOpen;
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
@@ -145,7 +147,42 @@ fn find_in_path_or_store(query: &str) -> Option<AppTarget> {
     None
 }
 
+fn extract_command_exe(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        (!exe.is_empty()).then(|| exe.to_string())
+    } else {
+        let exe = trimmed.split_whitespace().next()?;
+        (!exe.is_empty()).then(|| exe.to_string())
+    }
+}
+
+fn find_default_browser() -> Option<AppTarget> {
+    if let Some(prog_id) = read_reg_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+        Some("ProgId"),
+    ) {
+        let cmd_key = format!(r"{prog_id}\shell\open\command");
+        if let Some(cmd) = read_reg_sz(HKEY_CLASSES_ROOT, &cmd_key, None)
+            && let Some(exe) = extract_command_exe(&cmd)
+            && Path::new(&exe).is_file()
+        {
+            return Some(AppTarget::Path(exe));
+        }
+    }
+    find_app_path("chrome")
+        .or_else(|| find_app_path("msedge"))
+        .or_else(|| find_app_path("firefox"))
+}
+
 fn find_windows_app(name: &str) -> Option<AppTarget> {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "browser" | "web browser" | "default browser") {
+        return find_default_browser();
+    }
     find_app_path(name)
         .or_else(|| find_start_menu_shortcut(name))
         .or_else(|| find_in_path_or_store(name))
