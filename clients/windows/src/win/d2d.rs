@@ -2368,7 +2368,7 @@ impl Default for OnboardingVisualState {
         Self {
             step: OnboardingStep::Agent,
             provider_name: "OpenAI".to_string(),
-            model_name: "gpt-4o".to_string(),
+            model_name: "gpt-6-luna".to_string(),
             data_recipient: "OpenAI".to_string(),
             provider_key_target: "Freefall:OPENAI_API_KEY".to_string(),
             has_saved_key: true,

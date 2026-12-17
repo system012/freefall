@@ -552,7 +552,7 @@ fn onboarding_enforces_disclosure_gate_and_presets() {
 
     // OpenAI preset defaults & private-app refusal.
     let openai = ProviderId::OpenAi.preset();
-    assert_eq!(openai.default_model, "gpt-4o");
+    assert_eq!(openai.default_model, "gpt-6-luna");
     assert_eq!(openai.default_stt_model, "gpt-4o-mini-transcribe");
     assert_eq!(openai.default_tts_model, "gpt-4o-mini-tts");
     assert_eq!(ProviderId::ChatGptPlan.preset().default_model, "default");
@@ -752,40 +752,37 @@ fn tray_event_classification_never_double_fires_under_v4() {
 }
 
 #[test]
-fn settings_v1_to_v2_migration_and_brain_launch_options() {
-    assert_eq!(SETTINGS_VERSION, 2);
+fn settings_v2_to_v3_migration_and_brain_launch_options() {
+    assert_eq!(SETTINGS_VERSION, 3);
 
-    // v1 OpenAI install with legacy "gpt-6-luna" upgrades to "gpt-4o", empty stt/tts normalized.
-    let v1_openai = r#"{
-        "settings_version": 1,
+    // v2 OpenAI install with temporary "gpt-4o" migrates back to official "gpt-6-luna", empty stt/tts normalized.
+    let v2_openai = r#"{
+        "settings_version": 2,
         "provider": "openai",
-        "model": "gpt-6-luna",
+        "model": "gpt-4o",
         "stt_model": "",
         "tts_model": "   ",
         "follow_cursor": true
     }"#;
-    let migrated = AppSettings::from_json_str(v1_openai).expect("v1 openai json");
-    assert_eq!(migrated.settings_version, 2);
-    assert_eq!(migrated.model, "gpt-4o");
+    let migrated = AppSettings::from_json_str(v2_openai).expect("v2 openai json");
+    assert_eq!(migrated.settings_version, 3);
+    assert_eq!(migrated.model, "gpt-6-luna");
     assert_eq!(migrated.stt_model, "gpt-4o-mini-transcribe");
     assert_eq!(migrated.tts_model, "gpt-4o-mini-tts");
-    assert!(migrated.follow_cursor, "v1 opt-in preserved on v1->v2 migration");
+    assert!(migrated.follow_cursor, "v2 opt-in preserved on v2->v3 migration");
 
     // v1 ChatGPT plan install with legacy "gpt-6-luna" upgrades to "default".
     let v1_chatgpt = r#"{"settings_version": 1, "provider": "chatgpt-plan", "model": "gpt-6-luna"}"#;
     let migrated_cg = AppSettings::from_json_str(v1_chatgpt).expect("v1 chatgpt json");
-    assert_eq!(migrated_cg.settings_version, 2);
+    assert_eq!(migrated_cg.settings_version, 3);
     assert_eq!(migrated_cg.model, "default");
 
-    // Default settings -> valid OpenAI brain launch options.
+    // Default settings -> valid OpenAI brain launch options with official GPT-6 Luna & Realtime 2.1 slugs.
     let opts = format_brain_launch_options(&AppSettings::default());
-    assert_eq!(opts.provider.as_deref(), Some("openai:gpt-4o"));
-    assert_eq!(opts.decider.as_deref(), Some("local"));
+    assert_eq!(opts.provider.as_deref(), Some("openai:gpt-6-luna"));
+    assert_eq!(opts.decider, None);
     assert_eq!(opts.stt.as_deref(), Some("openai:gpt-4o-mini-transcribe"));
-    assert_eq!(
-        opts.live_provider.as_deref(),
-        Some("openai-realtime:gpt-4o-realtime-preview")
-    );
+    assert_eq!(opts.live_provider.as_deref(), Some("openai-realtime:gpt-realtime-2.1"));
     assert_eq!(opts.tts.as_deref(), Some("openai:gpt-4o-mini-tts"));
 
     // LocalWhisper -> whisper-local.
@@ -812,7 +809,7 @@ fn settings_v1_to_v2_migration_and_brain_launch_options() {
     assert_eq!(chatgpt.provider.as_deref(), Some("chatgpt:default"));
     assert_eq!(
         chatgpt.live_provider.as_deref(),
-        Some("openai-realtime:gpt-4o-realtime-preview")
+        Some("openai-realtime:gpt-realtime-2.1")
     );
 
     // Gemini -> gemini-live + custom vendor-prefixed STT/TTS preserved.
@@ -824,10 +821,7 @@ fn settings_v1_to_v2_migration_and_brain_launch_options() {
         ..AppSettings::default()
     });
     assert_eq!(gemini.provider.as_deref(), Some("gemini:gemini-2.5-pro"));
-    assert_eq!(
-        gemini.live_provider.as_deref(),
-        Some("gemini-live:gemini-2.0-flash-exp")
-    );
+    assert_eq!(gemini.live_provider.as_deref(), Some("gemini-live:gemini-4-live"));
     assert_eq!(gemini.stt.as_deref(), Some("groq:whisper-large-v3"));
     assert_eq!(gemini.tts.as_deref(), Some("openai-compatible:kokoro"));
 }

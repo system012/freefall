@@ -378,9 +378,7 @@ fn brain_command_with_options_forwards_all_voice_and_model_flags() {
             "--port",
             "8765",
             "--provider",
-            "openai:gpt-4o",
-            "--decider",
-            "local",
+            "openai:gpt-6-luna",
             "--stt",
             "openai:gpt-4o-mini-transcribe",
         ]
@@ -388,7 +386,7 @@ fn brain_command_with_options_forwards_all_voice_and_model_flags() {
     let envs: Vec<_> = cmd.get_envs().collect();
     assert!(envs.contains(&(
         "FREEFALL_LIVE_PROVIDER".as_ref(),
-        Some("openai-realtime:gpt-4o-realtime-preview".as_ref())
+        Some("openai-realtime:gpt-realtime-2.1".as_ref())
     )));
     assert!(envs.contains(&("FREEFALL_TTS".as_ref(), Some("openai:gpt-4o-mini-tts".as_ref()))));
 }

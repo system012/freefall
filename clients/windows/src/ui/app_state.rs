@@ -97,8 +97,9 @@ pub enum CaptureScopeSetting {
 
 /// Current persisted settings schema version.
 /// - Version 1 migrates legacy `follow_cursor: true` installs to `false` once.
-/// - Version 2 migrates legacy `"gpt-6-luna"` defaults to `"gpt-4o"` (OpenAI) or `"default"` (ChatGPT plan).
-pub const SETTINGS_VERSION: u32 = 2;
+/// - Version 2 normalized ChatGPT plan defaults (`"default"`) and STT/TTS defaults.
+/// - Version 3 restores the official `"gpt-6-luna"` slug for OpenAI if v2 migrated it to `"gpt-4o"`.
+pub const SETTINGS_VERSION: u32 = 3;
 
 /// DPI scale factor relative to Windows 96 DPI baseline (`>= 1.0`).
 pub fn dpi_scale(dpi: f32) -> f32 {
@@ -372,13 +373,13 @@ impl AppSettings {
         if loaded_version < 1 {
             s.follow_cursor = false;
         }
-        // One-time migration from pre-v2 installs: upgrade legacy fictional "gpt-6-luna" defaults.
-        if loaded_version < 2 {
-            if s.provider == ProviderId::OpenAi && s.model == "gpt-6-luna" {
-                s.model = "gpt-4o".to_string();
-            } else if s.provider == ProviderId::ChatGptPlan && s.model == "gpt-6-luna" {
-                s.model = "default".to_string();
-            }
+        // One-time migration from pre-v2 installs: ChatGPT plan uses "default".
+        if loaded_version < 2 && s.provider == ProviderId::ChatGptPlan && s.model == "gpt-6-luna" {
+            s.model = "default".to_string();
+        }
+        // One-time migration from v2 installs: restore official "gpt-6-luna" for OpenAI.
+        if loaded_version < 3 && s.provider == ProviderId::OpenAi && s.model == "gpt-4o" {
+            s.model = "gpt-6-luna".to_string();
         }
         s.settings_version = loaded_version.max(SETTINGS_VERSION);
 
@@ -425,9 +426,9 @@ pub fn format_brain_launch_options(settings: &AppSettings) -> crate::brain::Brai
         }
     };
     let live_provider = match settings.provider {
-        ProviderId::Gemini => Some("gemini-live:gemini-2.0-flash-exp".to_string()),
-        ProviderId::OpenAi | ProviderId::ChatGptPlan => Some("openai-realtime:gpt-4o-realtime-preview".to_string()),
-        _ => Some("openai-realtime:gpt-4o-realtime-preview".to_string()),
+        ProviderId::Gemini => Some("gemini-live:gemini-4-live".to_string()),
+        ProviderId::OpenAi | ProviderId::ChatGptPlan => Some("openai-realtime:gpt-realtime-2.1".to_string()),
+        _ => Some("openai-realtime:gpt-realtime-2.1".to_string()),
     };
     let tm = settings.tts_model.trim();
     let tts = Some(if tm.contains(':') {
@@ -437,9 +438,12 @@ pub fn format_brain_launch_options(settings: &AppSettings) -> crate::brain::Brai
     } else {
         format!("openai:{tm}")
     });
+    // Leave `decider` as `None` so `freefall serve` uses its native OpenAI Decisions
+    // model (`openai:gpt-6-luna`) when `OPENAI_API_KEY` is present and automatically
+    // falls back to `local` when no OpenAI key is set.
     crate::brain::BrainLaunchOptions {
         provider: Some(provider),
-        decider: Some("local".to_string()),
+        decider: None,
         stt,
         stt_language: None,
         live_provider,

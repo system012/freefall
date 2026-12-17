@@ -362,7 +362,7 @@ mod tests {
             decider: Some(" local ".into()),
             stt: Some("parakeet:v3".into()),
             stt_language: Some("  en  ".into()),
-            live_provider: Some("openai-realtime:gpt-4o-realtime-preview".into()),
+            live_provider: Some("openai-realtime:gpt-realtime-2.1".into()),
             tts: Some("openai:gpt-4o-mini-tts".into()),
         };
         let cmd = command_with_creds_and_options(Path::new("python.exe"), addr, &store, &|_| false, &opts);
@@ -393,7 +393,7 @@ mod tests {
         assert!(envs.contains(&("ANTHROPIC_API_KEY".as_ref(), Some("sk-ant-test".as_ref()))));
         assert!(envs.contains(&(
             "FREEFALL_LIVE_PROVIDER".as_ref(),
-            Some("openai-realtime:gpt-4o-realtime-preview".as_ref())
+            Some("openai-realtime:gpt-realtime-2.1".as_ref())
         )));
         assert!(envs.contains(&("FREEFALL_TTS".as_ref(), Some("openai:gpt-4o-mini-tts".as_ref()))));
 
