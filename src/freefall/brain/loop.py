@@ -1760,10 +1760,10 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
-                if not self.cfg.dry_run and cmd.verb in MUTATING:
-                    w = asyncio.create_task(self._watch_app_response(timing))
-                    watchers.append(w)
-                    self._watchers.append(w)
+                    if not self.cfg.dry_run:
+                        w = asyncio.create_task(self._watch_app_response(timing))
+                        watchers.append(w)
+                        self._watchers.append(w)
 
         assessments = []
         disp_task = asyncio.create_task(dispatcher())

@@ -293,18 +293,57 @@ impl CaptureInitError {
 }
 
 /// Activate and initialize a WASAPI capture `IAudioClient` in shared mode.
-/// If the device's native mix format is unsupported or fails `Initialize`, retries with
-/// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`
-/// requesting 24 kHz mono 16-bit PCM directly.
+/// Prefers `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`
+/// requesting 24 kHz mono 16-bit PCM directly so Windows Audio Engine handles bandlimited
+/// resampling, channel matrixing, and exotic driver `WAVEFORMATEXTENSIBLE` layouts natively.
+/// Falls back to the device's native mix format (with `StreamResampler`) if `AUTOCONVERTPCM`
+/// is rejected by a legacy driver.
 unsafe fn activate_and_init_capture_client(
     device: &IMMDevice,
 ) -> Result<(IAudioClient, AudioFormat), CaptureInitError> {
     // SAFETY: caller ensures COM is initialized on the current thread.
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+    // 1. Prefer Windows Audio Engine's built-in bandlimited SRC + mono mixdown to 24 kHz PCM16LE.
+    let auto_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
         if e.code() == E_ACCESSDENIED {
             CaptureInitError::AccessDenied
         } else {
             CaptureInitError::Other(format!("WASAPI Activate capture: {e}"))
+        }
+    })?;
+    let proto_wf = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: voice::CHANNELS,
+        nSamplesPerSec: voice::SAMPLE_RATE,
+        nAvgBytesPerSec: voice::SAMPLE_RATE * (voice::CHANNELS as u32) * 2,
+        nBlockAlign: voice::CHANNELS * 2,
+        wBitsPerSample: voice::BITS_PER_SAMPLE,
+        cbSize: 0,
+    };
+    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    match unsafe {
+        auto_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            BUFFER_DURATION_HNS,
+            0,
+            &proto_wf,
+            None,
+        )
+    } {
+        Ok(()) => return Ok((auto_client, AudioFormat::PROTOCOL_PCM16)),
+        Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
+        Err(_) => {
+            // Fall through to native mix format on a fresh IAudioClient.
+        }
+    }
+    drop(auto_client);
+
+    // 2. Fallback: open the device in its native mix format and resample in software.
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+        if e.code() == E_ACCESSDENIED {
+            CaptureInitError::AccessDenied
+        } else {
+            CaptureInitError::Other(format!("WASAPI Activate capture fallback: {e}"))
         }
     })?;
 
@@ -317,50 +356,16 @@ unsafe fn activate_and_init_capture_client(
     })?;
 
     let parsed = unsafe { parse_mix_format(mix_ptr) };
-    if let Ok(fmt) = parsed {
-        let init_res = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None) };
-        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
-        match init_res {
-            Ok(()) => return Ok((client, fmt)),
-            Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
-            Err(_) => {
-                // Fall through to AUTOCONVERTPCM retry on a fresh IAudioClient.
-            }
+    let fmt = match parsed {
+        Ok(f) => f,
+        Err(msg) => {
+            unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+            return Err(CaptureInitError::Other(msg));
         }
-    } else {
-        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
-    }
-    drop(client);
-
-    // Retry with WASAPI automatic PCM format conversion to 24 kHz mono PCM16LE.
-    let fallback_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
-        if e.code() == E_ACCESSDENIED {
-            CaptureInitError::AccessDenied
-        } else {
-            CaptureInitError::Other(format!("WASAPI Activate capture fallback: {e}"))
-        }
-    })?;
-    let fallback_wf = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
-        nChannels: voice::CHANNELS,
-        nSamplesPerSec: voice::SAMPLE_RATE,
-        nAvgBytesPerSec: voice::SAMPLE_RATE * (voice::CHANNELS as u32) * 2,
-        nBlockAlign: voice::CHANNELS * 2,
-        wBitsPerSample: voice::BITS_PER_SAMPLE,
-        cbSize: 0,
     };
-    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    unsafe {
-        fallback_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            BUFFER_DURATION_HNS,
-            0,
-            &fallback_wf,
-            None,
-        )
-    }
-    .map_err(|e| {
+    let init_res = unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_DURATION_HNS, 0, mix_ptr, None) };
+    unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+    init_res.map_err(|e| {
         if e.code() == E_ACCESSDENIED {
             CaptureInitError::AccessDenied
         } else {
@@ -368,7 +373,7 @@ unsafe fn activate_and_init_capture_client(
         }
     })?;
 
-    Ok((fallback_client, AudioFormat::PROTOCOL_PCM16))
+    Ok((client, fmt))
 }
 
 /// Enumerate active Windows audio capture endpoints (microphones) for Onboarding & Settings.

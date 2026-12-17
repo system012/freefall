@@ -34,8 +34,9 @@ use crate::ui::layout::{ConfirmPillLayout, LabelPillLayout, Rect, layout_confirm
 use crate::ui::theme::{Palette, ThemeConfig};
 use crate::win::d2d::{
     D2dContext, draw_confirm_pill, draw_drop_shape, draw_label_pill, draw_speech_bubble, read_wic_bitmap_bgra,
+    set_rt_transform,
 };
-use crate::win::shell_win::{dpi_scale, px_to_dip, window_dpi};
+use crate::win::shell_win::{dpi_scale, px_to_dip, scale_dip_to_px, window_dpi};
 
 static OVERLAY_CLASS_ONCE: Once = Once::new();
 const OVERLAY_CLASS_NAME: windows::core::PCWSTR = w!("FreefallOverlayPanel");
@@ -91,6 +92,7 @@ pub struct OverlayPanel {
     exclude_from_capture: bool,
     last_confirm_layout: Option<ConfirmPillLayout>,
     last_label_layout: Option<LabelPillLayout>,
+    roi_origin_dip: (f32, f32),
 }
 
 impl OverlayPanel {
@@ -129,6 +131,7 @@ impl OverlayPanel {
             exclude_from_capture: !let_model_see_freefall,
             last_confirm_layout: None,
             last_label_layout: None,
+            roi_origin_dip: (0.0, 0.0),
         };
         panel.set_exclude_from_capture(!let_model_see_freefall)?;
         Ok(panel)
@@ -210,9 +213,21 @@ impl OverlayPanel {
         }
     }
 
-    /// Drains queued Win32 mouse/keyboard events captured by `overlay_wndproc`.
+    /// Drains queued Win32 mouse/keyboard events captured by `overlay_wndproc`,
+    /// translating client-relative pointer coordinates back to screen-panel DIPs.
     pub fn drain_events(&self) -> Vec<OverlayWindowEvent> {
+        let (ox, oy) = self.roi_origin_dip;
         take_overlay_events(self.hwnd)
+            .into_iter()
+            .map(|ev| match ev {
+                OverlayWindowEvent::LeftDown { x, y, extra_info } => OverlayWindowEvent::LeftDown {
+                    x: x + ox,
+                    y: y + oy,
+                    extra_info,
+                },
+                other => other,
+            })
+            .collect()
     }
 
     /// Handles a mouse click at screen DIP `(px, py)` with strict `EVENT_TAG` + 0.5 s settle guards.
@@ -275,17 +290,67 @@ impl OverlayPanel {
         buddy.handle_confirm_key(vk, t, extra_info)
     }
 
-    /// Renders `frame` using Direct2D into a premultiplied BGRA bitmap and presents via `UpdateLayeredWindow`.
+    /// Renders `frame` using Direct2D into a tight premultiplied BGRA bitmap around the active
+    /// companion elements (instead of a full-screen 4K surface every frame) and presents via `UpdateLayeredWindow`.
     pub fn render(&mut self, ctx: &D2dContext, frame: &BuddyFrame, theme: ThemeConfig) -> Result<(), String> {
         self.dpi = window_dpi(self.hwnd);
         let dip_bounds = self.bounds_dips();
-        let w = self.bounds.w.max(1.0) as u32;
-        let h = self.bounds.h.max(1.0) as u32;
-        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
         let palette = Palette::for_config(theme);
 
         self.last_confirm_layout = None;
         self.last_label_layout = None;
+
+        // Compute layouts first so we can bound the layered surface tightly around what is drawn.
+        let confirm_layout = frame.confirm.as_ref().map(|confirm| {
+            let est_w = (confirm.summary.chars().count() as f32 * 7.2).clamp(60.0, 220.0);
+            layout_confirm_pill(frame.center, dip_bounds, est_w)
+        });
+        let label_layout = if confirm_layout.is_none() {
+            frame.label_text.as_ref().map(|label| {
+                let est_w = (label.chars().count() as f32 * 7.2).clamp(36.0, 240.0);
+                layout_label_pill(frame.center, dip_bounds, est_w)
+            })
+        } else {
+            None
+        };
+
+        let cx = frame.center.x as f32;
+        let cy = frame.center.y as f32;
+        let pad = 64.0_f32;
+        let mut min_x = cx - pad;
+        let mut min_y = cy - pad;
+        let mut max_x = cx + pad;
+        let mut max_y = cy + pad;
+
+        if let Some(l) = confirm_layout {
+            min_x = min_x.min(l.pill.x - 16.0);
+            min_y = min_y.min(l.pill.y - 16.0);
+            max_x = max_x.max(l.pill.x + l.pill.w + 16.0);
+            max_y = max_y.max(l.pill.y + l.pill.h + 16.0);
+        }
+        if let Some(l) = label_layout {
+            min_x = min_x.min(l.pill.x - 16.0);
+            min_y = min_y.min(l.pill.y - 16.0);
+            max_x = max_x.max(l.pill.x + l.pill.w + 16.0);
+            max_y = max_y.max(l.pill.y + l.pill.h + 16.0);
+        }
+        if frame.bubble.is_some() {
+            min_x = min_x.min(cx - 220.0);
+            min_y = min_y.min(cy - 180.0);
+            max_x = max_x.max(cx + 220.0);
+            max_y = max_y.max(cy + 80.0);
+        }
+
+        let roi_x = min_x.clamp(0.0, (dip_bounds.w - 1.0).max(0.0)).floor();
+        let roi_y = min_y.clamp(0.0, (dip_bounds.h - 1.0).max(0.0)).floor();
+        let roi_r = max_x.clamp(roi_x + 1.0, dip_bounds.w.max(1.0)).ceil();
+        let roi_b = max_y.clamp(roi_y + 1.0, dip_bounds.h.max(1.0)).ceil();
+        let w = scale_dip_to_px((roi_r - roi_x).max(1.0), self.dpi).max(1) as u32;
+        let h = scale_dip_to_px((roi_b - roi_y).max(1.0), self.dpi).max(1) as u32;
+        let dst_x = self.bounds.x as i32 + scale_dip_to_px(roi_x, self.dpi);
+        let dst_y = self.bounds.y as i32 + scale_dip_to_px(roi_y, self.dpi);
+
+        let (bitmap, rt) = ctx.create_wic_target(w, h, self.dpi)?;
 
         // SAFETY: paired BeginDraw/EndDraw on valid D2D render target.
         unsafe {
@@ -297,17 +362,14 @@ impl OverlayPanel {
                 a: 0.0,
             }));
         }
+        set_rt_transform(&rt, [1.0, 0.0, 0.0, 1.0, -roi_x, -roi_y]);
 
         let draw_res = (|| -> Result<(), String> {
             draw_drop_shape(&rt, &ctx.factory, &ctx.dwrite, frame, &palette, theme)?;
-            if let Some(confirm) = &frame.confirm {
-                let est_w = (confirm.summary.chars().count() as f32 * 7.2).clamp(60.0, 220.0);
-                let layout = layout_confirm_pill(frame.center, dip_bounds, est_w);
+            if let (Some(confirm), Some(layout)) = (&frame.confirm, confirm_layout) {
                 draw_confirm_pill(&rt, &ctx.factory, &ctx.dwrite, &layout, confirm, &palette)?;
                 self.last_confirm_layout = Some(layout);
-            } else if let Some(label) = &frame.label_text {
-                let est_w = (label.chars().count() as f32 * 7.2).clamp(36.0, 240.0);
-                let layout = layout_label_pill(frame.center, dip_bounds, est_w);
+            } else if let Some(layout) = label_layout {
                 draw_label_pill(&rt, &ctx.dwrite, &layout, frame, &palette)?;
                 self.last_label_layout = Some(layout);
             }
@@ -323,7 +385,8 @@ impl OverlayPanel {
         end_res.map_err(|e| format!("OverlayPanel EndDraw: {e}"))?;
 
         let (bw, bh, pixels) = read_wic_bitmap_bgra(&bitmap)?;
-        present_layered_bgra(self.hwnd, self.bounds.x as i32, self.bounds.y as i32, bw, bh, &pixels)
+        self.roi_origin_dip = (roi_x, roi_y);
+        present_layered_bgra(self.hwnd, dst_x, dst_y, bw, bh, &pixels)
     }
 }
 

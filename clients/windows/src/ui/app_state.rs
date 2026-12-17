@@ -176,6 +176,8 @@ pub struct AppSettings {
     pub remember_tasks: bool,
     /// Optional selected WASAPI capture device ID (`None` = Windows system default).
     pub microphone_id: Option<String>,
+    /// Optional ISO 639-1 speech-to-text language hint (e.g. `"it"`, `"en"`; `None` = auto-detect).
+    pub stt_language: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -213,6 +215,7 @@ impl Default for AppSettings {
             open_at_login: false,
             remember_tasks: true,
             microphone_id: None,
+            stt_language: None,
         }
     }
 }
@@ -257,6 +260,7 @@ impl AppSettings {
             "open_at_login": self.open_at_login,
             "remember_tasks": self.remember_tasks,
             "microphone_id": self.microphone_id,
+            "stt_language": self.stt_language,
         });
         serde_json::to_string_pretty(&val).expect("settings serialize")
     }
@@ -378,6 +382,13 @@ impl AppSettings {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);
         }
+        if let Some(lang) = v.get("stt_language") {
+            s.stt_language = lang
+                .as_str()
+                .map(str::trim)
+                .filter(|code| !code.is_empty() && !code.eq_ignore_ascii_case("auto"))
+                .map(|code| code.to_ascii_lowercase());
+        }
 
         // One-time migration from pre-v1 installs: disable idle cursor-following by default.
         if loaded_version < 1 {
@@ -451,7 +462,12 @@ pub fn format_brain_launch_options(settings: &AppSettings) -> crate::brain::Brai
         provider: Some(provider),
         decider: None,
         stt,
-        stt_language: None,
+        stt_language: settings
+            .stt_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(|s| s.to_ascii_lowercase()),
         live_provider,
         tts,
     }

@@ -578,7 +578,6 @@ mod gui {
                             }
                         }
                         UiToSession::SendAudioChunk(chunk) => {
-                            active_streaming = true;
                             if client.send_audio_chunk(&chunk).is_err() {
                                 reconnect_now = true;
                                 break;
@@ -1574,7 +1573,14 @@ mod gui {
         let mut voice_out_level = 0.0_f32;
         let mut settings_hover: Option<(f32, f32)> = None;
         let mut onboarding_hover: Option<(f32, f32)> = None;
-        let mut overlay_has_content = true;
+        let mut overlay_has_content = false;
+        let mut draw_has_content = false;
+        let mut last_cb_render: Option<Instant> = None;
+        let mut last_cb_sig: (String, Mode, bool, bool, Option<(i32, i32)>, ThemeConfig) =
+            (String::new(), bridge.settings.mode, false, false, None, theme);
+        let mut last_aux_render = Instant::now() - Duration::from_secs(1);
+        overlay.hide();
+        draw_panel.hide();
         let settings_hits = SettingsHitAreas::compute();
         let onboarding_hits = OnboardingHitAreas::compute();
 
@@ -2924,16 +2930,43 @@ mod gui {
             let wants_overlay =
                 frame.visible || frame.confirm.is_some() || frame.label_text.is_some() || frame.bubble.is_some();
             if wants_overlay {
+                if !overlay_has_content {
+                    overlay.show();
+                }
                 let _ = overlay.render(&ctx, &frame, theme);
                 overlay_has_content = true;
             } else if overlay_has_content {
-                // Clear layered overlay alpha to 0 once so nothing floats beside the user's cursor while idle.
-                let _ = overlay.render(&ctx, &frame, theme);
+                overlay.hide();
                 overlay_has_content = false;
             }
-            let _ = draw_panel.render(&ctx, &bridge.draw, now, theme);
 
-            if command_bar.is_visible() {
+            let has_drawings = !bridge.draw.items().is_empty();
+            if has_drawings {
+                if !draw_has_content {
+                    draw_panel.show_below(overlay.hwnd());
+                }
+                let _ = draw_panel.render(&ctx, &bridge.draw, now, theme);
+                draw_has_content = true;
+            } else if draw_has_content {
+                draw_panel.hide();
+                draw_has_content = false;
+            }
+
+            let cb_pos_key = bridge
+                .settings
+                .command_bar_pos
+                .map(|(x, y)| (x.round() as i32, y.round() as i32));
+            let cb_sig = (
+                command_bar_text.clone(),
+                bridge.settings.mode,
+                mic_listening,
+                is_active,
+                cb_pos_key,
+                theme,
+            );
+            let cb_anim_due = (mic_listening || is_active)
+                && last_cb_render.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+            if command_bar.is_visible() && (last_cb_render.is_none() || cb_sig != last_cb_sig || cb_anim_due) {
                 let cb_state = CommandBarVisualState {
                     input_text: command_bar_text.clone(),
                     mode: bridge.settings.mode,
@@ -2943,98 +2976,104 @@ mod gui {
                     time_secs: now as f32,
                 };
                 let _ = command_bar.render(&ctx, &cb_state, bridge.settings.command_bar_pos, theme);
+                last_cb_sig = cb_sig;
+                last_cb_render = Some(Instant::now());
             }
 
-            if popover.is_visible() {
-                let pop_state = build_popover_state(
-                    &session_status,
-                    frame.label_text.as_deref(),
-                    &bridge,
-                    &popover_ask_text,
-                    PopoverMicSnapshot {
-                        listening: mic_listening,
-                        audio_level: effective_audio_level,
-                        time_secs: now as f32,
-                        listening_secs: voice.current_capture_secs(),
-                    },
-                );
-                let anchor = tray.anchor_rect_dips(popover.dpi());
-                let _ = popover.render(&ctx, anchor, &pop_state, theme);
-            }
-
-            if settings_dialog.is_visible() {
-                let st_state = SettingsVisualState {
-                    active_section: settings_section,
-                    settings: bridge.settings.clone(),
-                    provider_key_saved,
-                    ask_before_acting,
-                    mic_status: mic_state.status.clone(),
-                    mic_privacy_denied: mic_state.privacy_denied,
-                    mic_level_test: mic_state.level_test,
-                    mic_check_counter: mic_state.check_counter,
-                    mic_devices: mic_state.devices.clone(),
-                    selected_mic_name: mic_state.selected_name.clone(),
-                    tts_test_status: tts_test_status.clone(),
-                    hotkey_status: hotkey_status.clone(),
-                    running_apps: running_apps.clone(),
-                    update_status: update_status.clone(),
-                    model_draft: model_name_draft.clone(),
-                    model_focused: dialog_focus == ActiveDialogFocus::SettingsModel,
-                    key_draft: api_key_draft.clone(),
-                    key_focused: dialog_focus == ActiveDialogFocus::SettingsKey,
-                    hovered_point: settings_hover,
-                };
-                let _ = settings_dialog.render_settings(&ctx, &st_state, theme);
-            }
-
-            if history_dialog.is_visible() {
-                let history_tasks = build_history_tasks(&bridge);
-                if !history_tasks.is_empty() && history_selected_index >= history_tasks.len() {
-                    history_selected_index = history_tasks.len() - 1;
+            let aux_due = last_aux_render.elapsed() >= Duration::from_millis(50);
+            if aux_due {
+                if popover.is_visible() {
+                    let pop_state = build_popover_state(
+                        &session_status,
+                        frame.label_text.as_deref(),
+                        &bridge,
+                        &popover_ask_text,
+                        PopoverMicSnapshot {
+                            listening: mic_listening,
+                            audio_level: effective_audio_level,
+                            time_secs: now as f32,
+                            listening_secs: voice.current_capture_secs(),
+                        },
+                    );
+                    let anchor = tray.anchor_rect_dips(popover.dpi());
+                    let _ = popover.render(&ctx, anchor, &pop_state, theme);
                 }
-                let h_state = HistoryVisualState {
-                    search_query: history_search_query.clone(),
-                    search_focused: dialog_focus == ActiveDialogFocus::HistorySearch,
-                    now_epoch_s: now_epoch,
-                    tasks: history_tasks,
-                    selected_index: history_selected_index,
-                };
-                let _ = history_dialog.render_history(&ctx, &h_state, theme);
-            }
 
-            if onboarding_dialog.is_visible() {
-                let preset = bridge.settings.provider.preset();
-                let key_target = provider_cred_key(bridge.settings.provider)
-                    .map(|k| format!("Freefall:{k}"))
-                    .unwrap_or_else(|| preset.credential_account.to_string());
-                let primary_label = match onboarding_flow.step() {
-                    OnboardingStep::Share => "Accept & Continue".to_string(),
-                    OnboardingStep::Practice => "Finish".to_string(),
-                    _ => "Continue".to_string(),
-                };
-                let ob_state = OnboardingVisualState {
-                    step: onboarding_flow.step(),
-                    provider_name: preset.display_name.to_string(),
-                    model_name: bridge.settings.model.clone(),
-                    data_recipient: preset.data_recipient.to_string(),
-                    provider_key_target: key_target,
-                    has_saved_key: provider_key_saved,
-                    permissions: ob_permissions,
-                    mic_detail: mic_state.status.clone(),
-                    hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
-                    disclosure_accepted: onboarding_disclosure_accepted,
-                    can_go_back: onboarding_flow.can_go_back(),
-                    can_skip: onboarding_flow.can_skip(),
-                    primary_label,
-                    hovered_point: onboarding_hover,
-                };
-                let _ = onboarding_dialog.render_onboarding_interactive(
-                    &ctx,
-                    &ob_state,
-                    &api_key_draft,
-                    dialog_focus == ActiveDialogFocus::OnboardingKey,
-                    theme,
-                );
+                if settings_dialog.is_visible() {
+                    let st_state = SettingsVisualState {
+                        active_section: settings_section,
+                        settings: bridge.settings.clone(),
+                        provider_key_saved,
+                        ask_before_acting,
+                        mic_status: mic_state.status.clone(),
+                        mic_privacy_denied: mic_state.privacy_denied,
+                        mic_level_test: mic_state.level_test,
+                        mic_check_counter: mic_state.check_counter,
+                        mic_devices: mic_state.devices.clone(),
+                        selected_mic_name: mic_state.selected_name.clone(),
+                        tts_test_status: tts_test_status.clone(),
+                        hotkey_status: hotkey_status.clone(),
+                        running_apps: running_apps.clone(),
+                        update_status: update_status.clone(),
+                        model_draft: model_name_draft.clone(),
+                        model_focused: dialog_focus == ActiveDialogFocus::SettingsModel,
+                        key_draft: api_key_draft.clone(),
+                        key_focused: dialog_focus == ActiveDialogFocus::SettingsKey,
+                        hovered_point: settings_hover,
+                    };
+                    let _ = settings_dialog.render_settings(&ctx, &st_state, theme);
+                }
+
+                if history_dialog.is_visible() {
+                    let history_tasks = build_history_tasks(&bridge);
+                    if !history_tasks.is_empty() && history_selected_index >= history_tasks.len() {
+                        history_selected_index = history_tasks.len() - 1;
+                    }
+                    let h_state = HistoryVisualState {
+                        search_query: history_search_query.clone(),
+                        search_focused: dialog_focus == ActiveDialogFocus::HistorySearch,
+                        now_epoch_s: now_epoch,
+                        tasks: history_tasks,
+                        selected_index: history_selected_index,
+                    };
+                    let _ = history_dialog.render_history(&ctx, &h_state, theme);
+                }
+
+                if onboarding_dialog.is_visible() {
+                    let preset = bridge.settings.provider.preset();
+                    let key_target = provider_cred_key(bridge.settings.provider)
+                        .map(|k| format!("Freefall:{k}"))
+                        .unwrap_or_else(|| preset.credential_account.to_string());
+                    let primary_label = match onboarding_flow.step() {
+                        OnboardingStep::Share => "Accept & Continue".to_string(),
+                        OnboardingStep::Practice => "Finish".to_string(),
+                        _ => "Continue".to_string(),
+                    };
+                    let ob_state = OnboardingVisualState {
+                        step: onboarding_flow.step(),
+                        provider_name: preset.display_name.to_string(),
+                        model_name: bridge.settings.model.clone(),
+                        data_recipient: preset.data_recipient.to_string(),
+                        provider_key_target: key_target,
+                        has_saved_key: provider_key_saved,
+                        permissions: ob_permissions,
+                        mic_detail: mic_state.status.clone(),
+                        hotkey_ptt: bridge.settings.hotkey_ptt.clone(),
+                        disclosure_accepted: onboarding_disclosure_accepted,
+                        can_go_back: onboarding_flow.can_go_back(),
+                        can_skip: onboarding_flow.can_skip(),
+                        primary_label,
+                        hovered_point: onboarding_hover,
+                    };
+                    let _ = onboarding_dialog.render_onboarding_interactive(
+                        &ctx,
+                        &ob_state,
+                        &api_key_draft,
+                        dialog_focus == ActiveDialogFocus::OnboardingKey,
+                        theme,
+                    );
+                }
+                last_aux_render = Instant::now();
             }
 
             thread::sleep(Duration::from_millis(16));
