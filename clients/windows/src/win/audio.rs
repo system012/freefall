@@ -323,7 +323,14 @@ unsafe fn activate_and_init_capture_client(
     };
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     match unsafe {
-        auto_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, CAPTURE_BUFFER_DURATION_HNS, 0, &proto_wf, None)
+        auto_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            CAPTURE_BUFFER_DURATION_HNS,
+            0,
+            &proto_wf,
+            None,
+        )
     } {
         Ok(()) => return Ok((auto_client, AudioFormat::PROTOCOL_PCM16)),
         Err(e) if e.code() == E_ACCESSDENIED => return Err(CaptureInitError::AccessDenied),
@@ -359,7 +366,14 @@ unsafe fn activate_and_init_capture_client(
         }
     };
     let init_res = unsafe {
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, CAPTURE_BUFFER_DURATION_HNS, 0, mix_ptr, None)
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            0,
+            CAPTURE_BUFFER_DURATION_HNS,
+            0,
+            mix_ptr,
+            None,
+        )
     };
     unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
     init_res.map_err(|e| {

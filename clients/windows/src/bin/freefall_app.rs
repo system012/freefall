@@ -3045,7 +3045,11 @@ mod gui {
                             listening: mic_listening,
                             audio_level: if mic_listening { effective_audio_level } else { 0.0 },
                             time_secs: if mic_listening { now as f32 } else { 0.0 },
-                            listening_secs: if mic_listening { voice.current_capture_secs() } else { 0.0 },
+                            listening_secs: if mic_listening {
+                                voice.current_capture_secs()
+                            } else {
+                                0.0
+                            },
                         },
                     );
                     let anchor = *cached_popover_anchor.get_or_insert_with(|| tray.anchor_rect_dips(popover.dpi()));
@@ -3145,14 +3149,15 @@ mod gui {
                         hovered_point: onboarding_hover,
                     };
                     let ob_key_focused = dialog_focus == ActiveDialogFocus::OnboardingKey;
-                    let needs_render = last_onboarding_state.as_ref().is_none_or(
-                        |(prev, prev_key, prev_focused, prev_theme)| {
-                            prev != &ob_state
-                                || prev_key != &api_key_draft
-                                || *prev_focused != ob_key_focused
-                                || *prev_theme != theme
-                        },
-                    );
+                    let needs_render =
+                        last_onboarding_state
+                            .as_ref()
+                            .is_none_or(|(prev, prev_key, prev_focused, prev_theme)| {
+                                prev != &ob_state
+                                    || prev_key != &api_key_draft
+                                    || *prev_focused != ob_key_focused
+                                    || *prev_theme != theme
+                            });
                     if needs_render {
                         let _ = onboarding_dialog.render_onboarding_interactive(
                             &ctx,
